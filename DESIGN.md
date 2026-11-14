@@ -117,6 +117,35 @@ flowchart LR
 
 Both critics have the same size. The **only** difference is the input.
 
+### Actor features (`obs["actor"]`, past only)
+
+Seen by the actor and both critics.
+
+| Feature | Value | What it means | Why it helps |
+|---|---|---|---|
+| recency | `log1p(t - last_access)` | How long since the page was last used | Recently used pages are often used again (what LRU uses) |
+| age | `log1p(t - insert_time)` | How long the page has been in the cache | An old page with no hits is probably junk |
+| frequency | `log1p(hits)` | Hits since the page was inserted (resets on eviction) | Pages hit while cached are worth keeping |
+| total requests | `log1p(total_requests)` | Requests to the page this episode, even across evictions | Separates popular pages (high count) from scan pages (count 1) |
+| reuse gap | `log1p(reuse_gap)` | When it was inserted, how long since its previous request | Pages that came back fast tend to come back fast again (hot pages small, loop pages about loop size, new pages large) |
+
+`log1p` keeps large time values on a small, smooth scale. The last two features
+give the actor the history ARC uses, so ARC's gain over LRU is learnable.
+
+### Privileged features (`obs["priv"]`, future)
+
+Seen by the **privileged critic only**. `d = slot_next - t` is how many requests
+until the page is needed again; `H = 4C` is the horizon.
+
+| Feature | Value | What it means | Why it helps the critic |
+|---|---|---|---|
+| distance | `log1p(min(d, H)) / log1p(H)` | How soon the page is needed, from 0 (now) to 1 (beyond H) | Pages needed soon will cause misses if evicted |
+| dead | `1 if d > H else 0` | The page will not be needed within the horizon | Dead pages are free to evict; many dead pages mean few future misses |
+| Belady rank | rank of `d` / (C-1) | Order of next use among cached pages; 1 = used last | 1 marks the page Belady would evict, i.e. the best choice |
+
+With these, the critic can estimate how many misses are coming, so its value
+estimate is more accurate and the advantage `G - V(s)` is less noisy.
+
 ---
 
 ## 4. Reward and discounting
