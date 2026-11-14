@@ -25,10 +25,20 @@ import numpy as np
 from sim.traces import Trace
 
 # Feature layout. Import these in networks instead of hard-coding sizes.
-# Actor (all past-only, log1p of): t-last_access, t-insert_time, hits since insert,
-#   requests to the page this episode (survives eviction), gap before the request that inserted it.
+#
+# Actor features (past only; actor + both critics). All are log1p(...):
+#   recency         t - last_access     how long since the page was used (LRU signal)
+#   age             t - insert_time     how long it has been cached (old + no hits = junk)
+#   frequency       hits                hits since insertion (resets on eviction)
+#   total_requests  total_requests      requests this episode, kept across evictions (popular vs scan)
+#   reuse_gap       reuse_gap           gap before the request that inserted it (fast returners return fast)
 ACTOR_FEATURES = ("recency", "age", "frequency", "total_requests", "reuse_gap")
-PRIV_FEATURES = ("next_use_dist", "dead", "belady_rank")  # log1p(min(d,H))/log1p(H), d>H, rank(d)/(C-1)
+#
+# Privileged features (future; privileged critic ONLY). d = slot_next - t, H = horizon:
+#   next_use_dist   log1p(min(d,H))/log1p(H)  how soon the page is needed (0 = now, 1 = beyond H)
+#   dead            d > H                     not needed within the horizon: free to evict
+#   belady_rank     rank(d) / (C-1)           1 = needed last = the page Belady would evict
+PRIV_FEATURES = ("next_use_dist", "dead", "belady_rank")
 ACTOR_DIM = len(ACTOR_FEATURES)
 PRIV_DIM = len(PRIV_FEATURES)
 
