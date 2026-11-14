@@ -11,8 +11,9 @@ Simulator details: [`sim/DESIGN.md`](../sim/DESIGN.md). Project goals: [`DESIGN.
 | `agent/networks.py` | `SlotEncoder`, `Actor`, the `Critic` base class, `StandardCritic`, the `CRITICS` registry |
 | `agent/ppo.py` | `RolloutBuffer`, `compute_advantages`, `PPOAgent` (act, collect, update, hooks) |
 | `agent/config.py` | `load_config` / `validate_config` for `config.yaml` |
-| `agent/metrics.py` | Person C: `explained_variance`, `gradient_variance` <!-- verify in T6b --> |
-| `scripts/train.py` | One run = one (critic, cache size, seed); writes `runs/` <!-- verify in T6b --> |
+| `agent/metrics.py` | Person C: `explained_variance`, `gradient_variance` (stub for now; `train.py` falls back to local copies) |
+| `scripts/train.py` | One run = one (critic, cache size, seed); writes a CSV and a checkpoint to `--out-dir` (default `runs/`) |
+| `scripts/bench_env.py` | Throughput benchmark: env steps/s, network cost, estimated training time per budget |
 | `tests_agent/` | pytest checks, one file per task (`conftest.py` holds shared fixtures) |
 
 ```mermaid
@@ -73,6 +74,10 @@ A shared trunk (as in HW3's `ActorCritic`) would let `priv` leak into the actor 
 **Near-uniform start.** `mlp()` uses orthogonal init. The actor's last layer has gain 0.01 (value head: 1.0),
 so the initial logits are almost equal and the first policy is close to uniform (entropy near `log C`).
 
+**Split first head layer.** `Actor.forward` applies the head's first layer in two pieces: the
+per-slot part on `slot_emb` and the pooled part, computed once per batch row and broadcast over slots.
+This is mathematically identical to `head(concat(slot_emb_i, pooled))` and about 2.2x faster at C = 1024.
+
 ## 3. Critic interface and registry
 
 | `Critic` contract | Rule |
@@ -95,7 +100,7 @@ Nothing else checks the critic's name.
 3. Register it: `CRITICS["privileged"] = PrivilegedCritic`.
 4. Run `python -m pytest tests_agent -q`. The critic contract tests are parametrized over `CRITICS`,
    so the new critic gets shape and permutation checks for free.
-5. Train: `python -m scripts.train --critic privileged --cache-size 64 --seed 0`. <!-- verify in T6b -->
+5. Train: `python -m scripts.train --critic privileged --cache-size 64 --seed 0` (`--critic` choices = `sorted(CRITICS)`).
 
 ```python
 class PrivilegedCritic(Critic):
@@ -150,9 +155,20 @@ gae_t   = delta_t + discount_t * lam * (1 - trunc_t) * gae_{t+1}
 ret_t   = gae_t + value_t
 ```
 
-**Why `lam = 1`.** Then `gae_t = G_t - V(s_t)`, the Monte Carlo return minus the critic's value.
-The critic is a pure baseline: it changes the variance of the gradient, never its expected value.
-That is exactly what H1 measures, and it keeps the gradient unbiased for both critics.
+**Why `lam = 1`, and what it does not fix.** With `lam = 1` there is no bootstrapping inside a rollout:
+`gae_t = G_t - V(s_t)`, where `G_t` is the discounted sum of rewards up to the rollout end. But each
+`G_t` still ends in a bootstrap, `V` at the rollout end (or `V(final_obs)` at a truncation). With
+32 envs x 256 steps a rollout covers about 500 requests per env, while the discount horizon is about
+4096 requests, so `bootstrap_weight` is about 0.95: the targets are mostly the critic's own estimate.
+
+| Role | Where | Bias |
+|---|---|---|
+| baseline | `- V(s_t)` in the advantage | none, for any critic, including the privileged one (the trace is exogenous and the actor never sees `priv`; Mao et al.) |
+| bootstrap | `V` at the rollout end / truncation inside `G_t` | biased by critic error, for every critic |
+
+So the privileged critic can help through both channels: lower baseline variance and better bootstrap
+targets. The rollout shape (`n_envs` x steps per env, same 8192 decisions per update) sets the bootstrap
+share; it is an open team decision. Report `bootstrap_weight` with the results.
 
 **Worked example** (1 env, 3 steps, illustrative numbers in scaled units). Step 1 truncates,
 so its `next_value` is V(final_obs) and nothing after it affects steps 0 and 1.
@@ -192,9 +208,9 @@ ev = explained_variance(agent.buffer.value, agent.buffer.ret)               # do
 miss = sim.policies.evaluate(trace, C, agent.as_policy(), n_episodes=8)      # same windows as baselines
 ```
 
-Planned metric signatures in `agent/metrics.py` (until Person C lands them, `train.py` uses
-small local fallbacks): `explained_variance(values, returns) -> float` and
-`gradient_variance(agent, n_batches=16, batch_size=...) -> float`. <!-- verify in T6b -->
+Metric signatures for `agent/metrics.py`: `explained_variance(values, returns) -> float` and
+`gradient_variance(agent, n_batches=16, batch_size=2048) -> float`. `train.py` imports them from
+`agent.metrics` once Person C defines them; until then (`ImportError`) it uses local fallbacks.
 
 **Batch dict keys** (from `RolloutBuffer.minibatches` / `sample`, flattened over `[T, N]`):
 
@@ -207,9 +223,24 @@ small local fallbacks): `explained_variance(values, returns) -> float` and
 | `advantage` | `[B]` | `ret - value` |
 | `return` | `[B]` | critic regression target |
 
-**CSV** `runs/{critic}_c{C}_s{seed}.csv`, one row per update; blank cells when a metric was not
-computed that update: `update`, `decisions`, `requests`, `wall_time`, `policy_loss`, `value_loss`,
-`entropy`, `kl`, `clipfrac`, `explained_var`, `train_miss_ratio`, `eval_miss_ratio`, `grad_var`. <!-- verify in T6b -->
+**CSV** `{out_dir}/{critic}_c{C}_s{seed}.csv`, one row per update (flushed as it goes); a blank cell
+means the metric was not computed that update. Columns, in order (`scripts/train.py` `COLUMNS`):
+
+| Column | Meaning |
+|---|---|
+| `update`, `decisions`, `requests` | update index (from 1); cumulative eviction decisions; cumulative trace requests (sum of `dt`) |
+| `wall_time` | seconds since training started |
+| `policy_loss`, `value_loss`, `entropy`, `kl`, `clipfrac` | `update()` averages over minibatches; `entropy` is divided by `log C` |
+| `explained_var` | `explained_variance(buffer.value, buffer.ret)`, every update |
+| `bootstrap_weight` | mean fraction of each return target's discount mass that comes from the critic's bootstrap: `w_t = discount_t * (1 if trunc_t or t == T-1 else w_{t+1})` |
+| `rollout_miss_ratio` | decisions / requests in this rollout (every decision is a miss): miss ratio of the stochastic training policy, every update |
+| `train_miss_ratio` | mean `info["episode"]["miss_ratio"]`, only when a 20k-request episode ended this rollout (often blank) |
+| `eval_miss_ratio` | greedy `as_policy()` on the fixed eval windows, every `eval_every` updates and at the last update |
+| `grad_var` | `gradient_variance(...)`, every `gradvar_every` updates |
+
+**Checkpoint** `{out_dir}/{critic}_c{C}_s{seed}.pt`: `{"agent": agent.state_dict(), "cfg", "update",
+"seed", "decisions"}`. It holds a config dict, so load it with `torch.load(path, weights_only=False)`,
+then `PPOAgent(C, critic, ckpt["cfg"]).load_state_dict(ckpt["agent"])`.
 
 ## 6. Config knobs (`config.yaml`)
 
@@ -223,7 +254,7 @@ Cache size, critic, and seed come from the command line; everything else is here
 | `model.hidden` | width of every MLP layer; actor and critics are the same size |
 | `ppo.rollout_decisions` | decisions per update across all envs (must be a multiple of `n_envs`; 32 x 256) |
 | `ppo.epochs`, `ppo.minibatch` | passes over each rollout; samples per gradient step |
-| `ppo.clip`, `ppo.lam` | PPO ratio clip; GAE lambda (1 = critic is a pure baseline) |
+| `ppo.clip`, `ppo.lam` | PPO ratio clip; GAE lambda (1 = no bootstrap inside a rollout; see "Why `lam = 1`") |
 | `ppo.actor_lr`, `ppo.critic_lr` | Adam learning rates of the two optimizers |
 | `ppo.entropy_coef` | multiplies `entropy / log(C)` |
 | `ppo.max_grad_norm` | grad-norm clip, applied to each network |
@@ -238,14 +269,27 @@ Cache size, critic, and seed come from the command line; everything else is here
 # from the repo root
 python -m pytest -q                    # sim tests.py + tests_agent/
 python -m pytest -q -m "not slow"      # skip the slow learning check
-python -m scripts.train --critic standard --cache-size 64 --seed 0 [--device auto] [--total-decisions N] [--config config.yaml]
+python -m scripts.train --critic standard --cache-size 64 --seed 0 \
+    [--device {auto,cpu,mps,cuda}] [--total-decisions N] [--config config.yaml] [--out-dir runs]
+python -m scripts.bench_env            # throughput: env, networks, estimated time per budget
 ```
-<!-- verify in T6b: train.py CLI flags -->
 
-- **Device:** `auto` uses cuda if available, otherwise cpu. MPS is opt-in (`--device mps`),
-  because small MLPs are often faster on CPU.
-- **Outputs:** `runs/{critic}_c{C}_s{seed}.csv` (one row per update) and `runs/{critic}_c{C}_s{seed}.pt`
-  (checkpoint every `checkpoint_every` updates and at the end). A missing trace is generated and saved. <!-- verify in T6b -->
+- **Device:** `auto` uses cuda if available, otherwise cpu. MPS is opt-in (`--device mps`; see below).
+- **Outputs:** CSV and checkpoint (every `checkpoint_every` updates and at the end) in `--out-dir`.
+  A missing trace `data/trace_c{C}_s0.npz` is generated and saved.
+
+### Known behavior
+
+- **Greedy eval is volatile early.** `as_policy()` takes the argmax of a near-uniform policy, so small
+  logit changes flip many choices (C = 8 runs swung 0.45 to 0.89 between consecutive evals).
+  Use `rollout_miss_ratio` for early trends.
+- **`gamma = 1 - 1/4096` learns slowly.** With the current rollout shape, early updates are small and
+  noisy (KL about 1e-4 to 1e-3; entropy stays above 0.85 of `log C` after 60 updates at C = 8).
+  With `gamma = 1 - 1/64` the same code reliably beats LRU (4/4 seeds reach greedy 0.46 to 0.50 vs
+  LRU 0.60, ARC about 0.45), which is what the slow test checks.
+- **MPS crashes** on torch 2.15 / macOS 14.6. On the M4 use `--device cpu`; run C = 1024 on the cluster (cuda).
+- **Throughput** (`scripts/bench_env.py`, M4 CPU, before the split head layer): the network update
+  dominates; C = 1024 took about 66 s per 8192-decision update (actor head now ~2.2x faster); env <= 7%.
 
 ## 8. Tests (`tests_agent/`)
 
@@ -254,12 +298,14 @@ Run with `python -m pytest tests_agent -q`. Main checks:
 - [x] `config.yaml` has every required key, a budget for C = 64, 256, 1024, and `rollout_decisions % n_envs == 0`
 - [x] `validate_config` rejects a missing key; stub signatures match the contracts
 - [x] every `CRITICS` entry subclasses `Critic`; `make_critic("nope")` raises
-- [ ] shapes at C = 8, 64, 1024; permuting slots permutes logits and leaves every critic's value unchanged
-- [ ] `priv` cannot change the actor's output (closes the box in `sim/DESIGN.md`); critics with `uses_priv = False` ignore it
-- [ ] initial actor entropy near `log C`; `update` changes both networks and lowers value loss on a fixed buffer
-- [ ] `lam = 1` advantages equal the direct discounted sum; truncation stops accumulation; `lam = 0` gives the TD error
-- [ ] `store_priv` allocation; `minibatches` covers every index once; `sample(n)` returns n rows; reward scale applied
-- [ ] `act` log-probs match the actor; `next_value == V(final_obs)` on truncated steps; first minibatch has ratio 1
-- [ ] `policy_gradient` changes no weights; `as_policy` works with `evaluate`; `state_dict` round-trips
-- [ ] (slow) at C = 8, eval miss ratio drops clearly below Random toward LRU
-- [ ] `train.py` smoke run writes the CSV and checkpoint; same seed gives the same first row
+- [x] shapes at C = 8, 64, 1024; permuting slots permutes logits and leaves every critic's value unchanged
+- [x] `priv` cannot change the actor's output (closes the box in `sim/DESIGN.md`); critics with `uses_priv = False` ignore it
+- [x] initial actor entropy near `log C`; `update` changes both networks and lowers value loss on a fixed buffer
+- [x] `lam = 1` advantages equal the direct discounted sum; truncation stops accumulation; `lam = 0` gives the TD error
+- [x] `store_priv` allocation; `minibatches` covers every index once; `sample(n)` returns n rows; reward scale applied
+- [x] `act` log-probs match the actor; `next_value == V(final_obs)` on truncated steps; first minibatch has ratio 1
+- [x] `policy_gradient` changes no weights; `as_policy` works with `evaluate`; `state_dict` round-trips
+- [x] a privileged critic plugs in by registration alone (`PrivProbeCritic`): `priv` is stored, routed, and trained on
+- [x] (slow) at C = 8 with `gamma = 1 - 1/64`, rollout miss ratio falls and the greedy policy beats LRU
+- [x] `train.py`: CSV has exactly `COLUMNS`, checkpoint loads; same seed, same rows; unknown `--critic` rejected
+- [x] `train.py`: missing trace is generated; `bootstrap_weight` on a hand-built buffer; local metric fallbacks

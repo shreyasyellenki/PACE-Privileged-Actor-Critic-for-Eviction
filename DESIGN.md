@@ -8,7 +8,7 @@
 - **H3:** the speedup grows with cache size (longer reward delay)
 
 The actor never sees the future, so the learned policy is still deployable.
-Simulator details: [`sim/DESIGN.md`](sim/DESIGN.md).
+Simulator details: [`sim/DESIGN.md`](sim/DESIGN.md). Agent details: [`agent/DESIGN.md`](agent/DESIGN.md).
 
 ---
 
@@ -178,7 +178,7 @@ One PPO iteration. Repeat until the step budget is used.
 
 ```mermaid
 flowchart TB
-    S1["1 · Collect rollout<br/>16 envs × 512 steps<br/>store obs, slot, reward, discount"]
+    S1["1 · Collect rollout<br/>32 envs × 256 steps<br/>store obs, slot, reward, discount"]
     S2["2 · Critic scores each state<br/>V(s)"]
     S3["3 · Advantages<br/>A = G − V(s)<br/>G uses discount = γ^dt"]
     S4["4 · Update<br/>actor: clipped policy gradient<br/>critic: fit V(s) to G"]
@@ -190,7 +190,8 @@ Rules for `ppo.py`:
 
 - Use `discount` from the env, not a fixed gamma.
 - Episodes are **truncated**: bootstrap with `discount * V(final_obs)`.
-- Main runs use lambda = 1, so the critic is a pure baseline and the gradient stays unbiased.
+- Main runs use lambda = 1 (no bootstrapping inside a rollout), but targets still bootstrap from V at the
+  rollout end, so the critic is also a bootstrap target, not only a baseline; see [`agent/DESIGN.md`](agent/DESIGN.md).
 
 ---
 
@@ -277,9 +278,11 @@ flowchart LR
 
 ```
 sim/        traces.py, cache_env.py, policies.py, DESIGN.md
-agent/      ppo.py, metrics.py
-scripts/    train.py, evaluate.py, plot.py, sweep.sh
-tests.py    correctness checks
+agent/      networks.py, ppo.py, config.py, metrics.py, DESIGN.md
+scripts/    train.py, evaluate.py, plot.py, sweep.sh, bench_env.py
+tests.py    correctness checks (sim)
+tests_agent/ agent and train.py checks
+pytest.ini  pytest settings (slow marker)
 config.yaml shared settings
 data/       traces (gitignored)
 runs/       logs, checkpoints (gitignored)
