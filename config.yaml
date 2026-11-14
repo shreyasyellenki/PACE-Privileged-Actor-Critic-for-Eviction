@@ -1,0 +1,11 @@
+# Shared settings; cache size, critic, and seed are passed on the command line.
+trace: data/synthetic.npz
+episode_len: 20000
+n_envs: 32
+lam: 1.0
+ppo:
+  lr: 3.0e-4
+  clip: 0.2
+  epochs: 4
+  minibatch: 2048
+  rollout_decisions: 8192
