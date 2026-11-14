@@ -22,6 +22,7 @@ from typing import ClassVar, Sequence
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from sim.cache_env import ACTOR_DIM, PRIV_DIM  # noqa: F401  (PRIV_DIM: for privileged critics)
 
@@ -73,8 +74,10 @@ class Actor(nn.Module):
     def forward(self, actor_obs: torch.Tensor) -> torch.Tensor:
         """actor_obs [B, C, ACTOR_DIM] -> logits [B, C]."""
         emb, pooled = self.encoder(actor_obs)
-        pooled = pooled.unsqueeze(-2).expand(*emb.shape[:-1], pooled.shape[-1])
-        return self.head(torch.cat([emb, pooled], dim=-1)).squeeze(-1)
+        # head[0] acts on concat(emb, pooled); its pooled half is computed once per batch row, not per slot
+        first, h = self.head[0], emb.shape[-1]
+        z = F.linear(emb, first.weight[:, :h], first.bias) + F.linear(pooled, first.weight[:, h:]).unsqueeze(-2)
+        return self.head[2:](self.head[1](z)).squeeze(-1)
 
     def dist(self, actor_obs: torch.Tensor) -> torch.distributions.Categorical:
         """Categorical over slots."""
