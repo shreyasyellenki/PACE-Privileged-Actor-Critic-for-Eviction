@@ -138,37 +138,65 @@ class PPOAgent:
         self.device = torch.device(device)
         self.gamma = gamma
         self.reward_scale = 1 - gamma
-        self.actor: Actor
-        self.critic: Critic
-        self.buffer: RolloutBuffer
-        raise NotImplementedError
+        hidden, p = cfg["model"]["hidden"], cfg["ppo"]
+        self.actor: Actor = Actor(hidden).to(self.device)
+        self.critic: Critic = make_critic(critic_name, hidden).to(self.device)
+        self.actor_opt = torch.optim.Adam(self.actor.parameters(), lr=p["actor_lr"], eps=1e-5)
+        self.critic_opt = torch.optim.Adam(self.critic.parameters(), lr=p["critic_lr"], eps=1e-5)
+        n_envs = cfg["n_envs"]
+        self.buffer: RolloutBuffer = RolloutBuffer(p["rollout_decisions"] // n_envs, n_envs, cache_size,
+                                                   self.critic.uses_priv, self.device)
 
     # ------------------------------------------------------------------ acting
 
     def obs_to_tensors(self, obs: dict[str, np.ndarray]) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Env obs dict ([N, C, F] numpy) -> (actor, priv or None) tensors on device.
         priv is None unless the critic uses it."""
-        raise NotImplementedError
+        actor = torch.as_tensor(obs["actor"], device=self.device)
+        priv = torch.as_tensor(obs["priv"], device=self.device) if self.critic.uses_priv else None
+        return actor, priv
 
     def critic_inputs(self, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor | None]:
         """(actor_obs, priv_obs or None) for the critic. The ONLY place that decides whether the
         critic sees priv."""
-        raise NotImplementedError
+        return batch["actor"], (batch["priv"] if self.critic.uses_priv else None)
 
     @torch.no_grad()
     def act(self, obs: dict[str, np.ndarray]) -> dict[str, torch.Tensor]:
         """Sample one action per env. Returns {"action" [N] int64, "logp" [N], "value" [N]}."""
-        raise NotImplementedError
+        actor, priv = self.obs_to_tensors(obs)
+        dist = self.actor.dist(actor)
+        action = dist.sample()
+        return {"action": action, "logp": dist.log_prob(action), "value": self.critic(actor, priv)}
 
     @torch.no_grad()
     def value(self, obs: dict[str, np.ndarray]) -> torch.Tensor:
         """Critic value [N] (scaled units) of a batch of env observations."""
-        raise NotImplementedError
+        return self.critic(*self.obs_to_tensors(obs))
 
     def collect_rollout(self, venv: VecCacheEnv, obs: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], list[dict]]:
         """Run T = buffer.n_steps steps in all envs, filling self.buffer.
         Returns (obs to continue from, list of info["episode"] dicts of episodes that ended)."""
-        raise NotImplementedError
+        buf, episodes = self.buffer, []
+        for t in range(buf.n_steps):
+            out = self.act(obs)
+            next_obs, reward, _, trunc, infos = venv.step(out["action"].cpu().numpy())
+            final_value = torch.zeros(venv.n_envs, device=self.device)
+            done = np.flatnonzero(trunc)
+            if len(done):
+                final = {k: np.stack([infos[i]["final_obs"][k] for i in done]) for k in ("actor", "priv")}
+                final_value[torch.as_tensor(done, device=self.device)] = self.value(final)
+                episodes += [infos[i]["episode"] for i in done]
+            discount = np.array([info["discount"] for info in infos], dtype=np.float32)
+            actor, priv = self.obs_to_tensors(obs)
+            buf.add(t, actor, priv, out["action"], out["logp"], out["value"], torch.as_tensor(reward),
+                    torch.as_tensor(discount), torch.as_tensor(trunc), final_value)
+            obs = next_obs
+        # next_value[t] = V(obs at t+1) unless env truncated at t (then it already holds V(final_obs))
+        nv, tr = buf.next_value, buf.trunc
+        nv[:-1] = torch.where(tr[:-1], nv[:-1], buf.value[1:])
+        nv[-1] = torch.where(tr[-1], nv[-1], self.value(obs))
+        return obs, episodes
 
     # ------------------------------------------------------------------ learning
 
@@ -176,26 +204,78 @@ class PPOAgent:
         """compute_advantages, then `epochs` passes of shuffled minibatches:
             actor:  clipped surrogate + entropy_coef * entropy / log(C)   (advantages normalized per minibatch)
             critic: MSE(value, return)
-        Returns averaged {"policy_loss", "value_loss", "entropy", "kl", "clipfrac"}.
+        Returns averaged {"policy_loss", "value_loss", "entropy", "kl", "clipfrac"}; entropy is
+        normalized by log(C) (1 = uniform over slots).
         After it returns, buffer.value / buffer.ret hold this rollout's values and returns (for
         explained variance)."""
-        raise NotImplementedError
+        p = self.cfg["ppo"]
+        compute_advantages(self.buffer, p["lam"], self.reward_scale)
+        log_c = float(np.log(self.cache_size))
+        stats: dict[str, list[float]] = {k: [] for k in ("policy_loss", "value_loss", "entropy", "kl", "clipfrac")}
+        for _ in range(p["epochs"]):
+            for mb in self.buffer.minibatches(p["minibatch"]):
+                dist = self.actor.dist(mb["actor"])
+                logp = dist.log_prob(mb["action"])
+                log_ratio = logp - mb["logp"]
+                ratio = log_ratio.exp()
+                adv = mb["advantage"]
+                adv = (adv - adv.mean()) / (adv.std(correction=0) + 1e-8)
+                policy_loss = -torch.min(ratio * adv, ratio.clamp(1 - p["clip"], 1 + p["clip"]) * adv).mean()
+                entropy = dist.entropy().mean() / log_c
+                self._step(self.actor_opt, self.actor, policy_loss - p["entropy_coef"] * entropy)
+
+                value_loss = (self.critic(*self.critic_inputs(mb)) - mb["return"]).pow(2).mean()
+                self._step(self.critic_opt, self.critic, value_loss)
+
+                with torch.no_grad():
+                    stats["policy_loss"].append(policy_loss.item())
+                    stats["value_loss"].append(value_loss.item())
+                    stats["entropy"].append(entropy.item())
+                    stats["kl"].append(((ratio - 1) - log_ratio).mean().item())
+                    stats["clipfrac"].append(((ratio - 1).abs() > p["clip"]).float().mean().item())
+        return {k: float(np.mean(v)) for k, v in stats.items()}
+
+    def _step(self, opt: torch.optim.Optimizer, net: torch.nn.Module, loss: torch.Tensor) -> None:
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(net.parameters(), self.cfg["ppo"]["max_grad_norm"])
+        opt.step()
 
     def policy_gradient(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
         """Flat gradient of -(advantage * logp(action)).mean() w.r.t. actor parameters at the current
-        weights. Does not change any weights or touch the critic. Used for gradient variance (H1)."""
-        raise NotImplementedError
+        weights. Does not change any weights or touch the critic. Used for gradient variance (H1).
+        Uses the raw (unnormalized) advantages, i.e. the plain policy-gradient estimator."""
+        params = [q for q in self.actor.parameters() if q.requires_grad]
+        logp = self.actor.dist(batch["actor"]).log_prob(batch["action"])
+        grads = torch.autograd.grad(-(batch["advantage"] * logp).mean(), params)
+        return torch.cat([g.reshape(-1) for g in grads])
 
     # ------------------------------------------------------------------ evaluation / checkpoints
 
     def as_policy(self) -> Callable[[CacheEnv], int]:
         """Greedy baseline-style policy(env) -> slot (argmax logits on env.observe()["actor"]).
         Works with sim.policies.evaluate / run_episode."""
-        raise NotImplementedError
+        actor, device = self.actor, self.device
+
+        @torch.no_grad()
+        def policy(env: CacheEnv) -> int:
+            obs = torch.as_tensor(env.observe()["actor"], device=device).unsqueeze(0)
+            return int(actor(obs).argmax(dim=-1).item())
+
+        return policy
 
     def state_dict(self) -> dict:
         """Actor, critic, both optimizers, critic_name, cache_size."""
-        raise NotImplementedError
+        return {"actor": self.actor.state_dict(), "critic": self.critic.state_dict(),
+                "actor_opt": self.actor_opt.state_dict(), "critic_opt": self.critic_opt.state_dict(),
+                "critic_name": self.critic_name, "cache_size": self.cache_size}
 
     def load_state_dict(self, state: dict) -> None:
-        raise NotImplementedError
+        """Raises ValueError if the checkpoint is for a different critic or cache size."""
+        for k in ("critic_name", "cache_size"):
+            if state[k] != getattr(self, k):
+                raise ValueError(f"checkpoint {k}={state[k]!r} but agent has {getattr(self, k)!r}")
+        self.actor.load_state_dict(state["actor"])
+        self.critic.load_state_dict(state["critic"])
+        self.actor_opt.load_state_dict(state["actor_opt"])
+        self.critic_opt.load_state_dict(state["critic_opt"])
