@@ -9,7 +9,7 @@ from agent import networks
 from agent.networks import Critic, SlotEncoder, mlp
 from agent.ppo import PPOAgent
 from sim.cache_env import ACTOR_DIM, PRIV_DIM, VecCacheEnv
-from sim.policies import evaluate, random_policy
+from sim.policies import evaluate
 from sim.traces import make_trace
 
 C = 8
@@ -172,21 +172,30 @@ def test_state_dict_round_trip(small_cfg, tiny_trace):
 
 
 @pytest.mark.slow
-def test_learns_to_beat_random():
-    """About 20 s on CPU. Catches sign errors / broken advantages before any expensive run."""
+def test_learns_to_beat_lru_with_a_short_horizon():
+    """About 15 s on CPU. Catches sign errors / broken advantages before any expensive run.
+
+    Uses a short discount horizon (gamma = 1 - 1/64) so credit assignment is easy and learning is
+    reliable across seeds; with the project's 1 - 1/4096 the targets are ~95% critic bootstrap and
+    early learning at this budget is too noisy to assert on."""
     from agent.config import load_config
+    from sim.policies import lru
+    gamma = 1 - 1 / 64
     torch.manual_seed(0)
     cfg = load_config()
     cfg["n_envs"], cfg["episode_len"] = 16, 4000
-    cfg["ppo"].update(rollout_decisions=16 * 128, minibatch=512)
+    cfg["ppo"].update(rollout_decisions=16 * 128, minibatch=512, actor_lr=1e-3)
     trace = make_trace(200_000, C, seed=0)
     kw = dict(episode_len=4000)
-    random_mr = evaluate(trace, C, random_policy, **kw)
-    agent, venv, obs = make(cfg, trace)
-    evals = []
-    for u in range(40):
+    lru_mr = evaluate(trace, C, lru, **kw)
+    agent = PPOAgent(C, "standard", cfg, gamma=gamma)
+    venv = VecCacheEnv(trace, C, 16, seed=0, episode_len=4000, gamma=gamma)
+    obs, _ = venv.reset()
+    rollout_mr = []
+    for _ in range(40):
         obs, _ = agent.collect_rollout(venv, obs)
         agent.update()
-        if u >= 30 and u % 5 == 0:
-            evals.append(evaluate(trace, C, agent.as_policy(), **kw))
-    assert np.mean(evals) < random_mr - 0.05, (evals, random_mr)
+        dt = agent.buffer.discount.double().log().sum().item() / np.log(gamma)
+        rollout_mr.append(agent.buffer.n_steps * agent.buffer.n_envs / dt)
+    assert np.mean(rollout_mr[-5:]) < np.mean(rollout_mr[:5]) - 0.05, rollout_mr
+    assert evaluate(trace, C, agent.as_policy(), **kw) < lru_mr
