@@ -21,7 +21,7 @@ flowchart TB
     subgraph SIM["sim/ · Person A"]
         T["Trace<br/>requests + next_use"]
         E["CacheEnv<br/>the simulator"]
-        B["Baselines<br/>LRU · LFU · Random · Belady"]
+        B["Baselines<br/>LRU · LFU · ARC · Random · Belady"]
     end
     subgraph AGENT["agent/ppo.py + train.py · Person B"]
         P["PPO<br/>actor + critic"]
@@ -88,7 +88,7 @@ The env always returns both parts. The training code decides who gets `priv`.
 
 ```mermaid
 flowchart LR
-    PAST["obs['actor']<br/>PAST<br/>recency · age · frequency"]
+    PAST["obs['actor']<br/>PAST<br/>recency · age · frequency<br/>total requests · reuse gap"]
     FUT["obs['priv']<br/>FUTURE<br/>next-use distance · dead · Belady rank"]
 
     ACT["Actor<br/>picks the slot<br/>(deployed)"]
@@ -175,7 +175,7 @@ flowchart TB
     TR -- "every update" --> XV["Explained variance<br/>1 − Var(G − V) / Var(G)"]
     TR -- "every 25 updates" --> GV["Gradient variance<br/>freeze, 16 batches"]
     TR -- "every 10 updates" --> EV["Evaluate actor<br/>fixed eval windows"]
-    BL["Baselines<br/>same eval windows"] --> TG["Target miss ratio"]
+    BL["LRU + ARC<br/>same eval windows"] --> TG["Target miss ratio<br/>midpoint of LRU and ARC"]
     EV --> ST["Steps to target"]
     TG --> ST
     XV --> CSV[("runs/critic_cC_sSEED.csv")]
@@ -191,6 +191,12 @@ flowchart TB
 | Speedup vs cache size | H3 |
 | Explained variance | Does the critic use `priv`? |
 | Miss ratio, gap closed vs LRU and Belady | Overall quality |
+
+**Why the target uses ARC, not Belady:** Belady sees the future, so a target near it may be
+unreachable for our past-only actor. ARC is past-only and clearly beats LRU on our traces,
+so the LRU–ARC midpoint is a target a past-only agent can reach. If neither critic reaches it,
+H1 (gradient variance) still has an answer, and learning speed can be compared by area
+under the learning curve.
 
 ---
 
