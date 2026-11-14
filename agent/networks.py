@@ -29,7 +29,16 @@ from sim.cache_env import ACTOR_DIM, PRIV_DIM  # noqa: F401  (PRIV_DIM: for priv
 def mlp(sizes: Sequence[int], activation: type[nn.Module] = nn.ReLU, out_gain: float = 1.0) -> nn.Sequential:
     """MLP with layer sizes [in, h1, ..., out]; activation between layers, none after the last.
     Orthogonal init (gain sqrt(2) on hidden layers, `out_gain` on the last layer), zero biases."""
-    raise NotImplementedError
+    layers: list[nn.Module] = []
+    n = len(sizes) - 1
+    for i in range(n):
+        lin = nn.Linear(sizes[i], sizes[i + 1])
+        nn.init.orthogonal_(lin.weight, gain=out_gain if i == n - 1 else 2 ** 0.5)
+        nn.init.zeros_(lin.bias)
+        layers.append(lin)
+        if i < n - 1:
+            layers.append(activation())
+    return nn.Sequential(*layers)
 
 
 class SlotEncoder(nn.Module):
@@ -42,10 +51,11 @@ class SlotEncoder(nn.Module):
     def __init__(self, in_dim: int, hidden: int):
         super().__init__()
         self.in_dim, self.hidden = in_dim, hidden
-        raise NotImplementedError
+        self.net = nn.Sequential(mlp([in_dim, hidden, hidden]), nn.ReLU())
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        raise NotImplementedError
+        emb = self.net(x)
+        return emb, torch.cat([emb.mean(dim=-2), emb.amax(dim=-2)], dim=-1)
 
 
 class Actor(nn.Module):
@@ -57,11 +67,14 @@ class Actor(nn.Module):
 
     def __init__(self, hidden: int = 64):
         super().__init__()
-        raise NotImplementedError
+        self.encoder = SlotEncoder(ACTOR_DIM, hidden)
+        self.head = mlp([3 * hidden, hidden, 1], out_gain=0.01)
 
     def forward(self, actor_obs: torch.Tensor) -> torch.Tensor:
         """actor_obs [B, C, ACTOR_DIM] -> logits [B, C]."""
-        raise NotImplementedError
+        emb, pooled = self.encoder(actor_obs)
+        pooled = pooled.unsqueeze(-2).expand(*emb.shape[:-1], pooled.shape[-1])
+        return self.head(torch.cat([emb, pooled], dim=-1)).squeeze(-1)
 
     def dist(self, actor_obs: torch.Tensor) -> torch.distributions.Categorical:
         """Categorical over slots."""
@@ -94,10 +107,11 @@ class StandardCritic(Critic):
 
     def __init__(self, hidden: int = 64):
         super().__init__(hidden)
-        raise NotImplementedError
+        self.encoder = SlotEncoder(ACTOR_DIM, hidden)
+        self.head = mlp([2 * hidden, hidden, 1], out_gain=1.0)
 
     def forward(self, actor_obs: torch.Tensor, priv_obs: torch.Tensor | None = None) -> torch.Tensor:
-        raise NotImplementedError
+        return self.head(self.encoder(actor_obs)[1]).squeeze(-1)
 
 
 CRITICS: dict[str, type[Critic]] = {"standard": StandardCritic}
