@@ -50,26 +50,56 @@ class RolloutBuffer:
         self.n_steps, self.n_envs, self.cache_size = n_steps, n_envs, cache_size
         self.store_priv = store_priv
         self.device = torch.device(device)
-        raise NotImplementedError
+        T, N, C, dev = n_steps, n_envs, cache_size, self.device
+        f32 = dict(dtype=torch.float32, device=dev)
+        self.actor = torch.zeros(T, N, C, ACTOR_DIM, **f32)
+        self.priv = torch.zeros(T, N, C, PRIV_DIM, **f32) if store_priv else None
+        self.action = torch.zeros(T, N, dtype=torch.int64, device=dev)
+        self.logp, self.value, self.reward, self.discount, self.next_value, self.advantage, self.ret = (
+            torch.zeros(T, N, **f32) for _ in range(7))
+        self.trunc = torch.zeros(T, N, dtype=torch.bool, device=dev)
 
     def add(self, t: int, actor: torch.Tensor, priv: torch.Tensor | None, action: torch.Tensor,
             logp: torch.Tensor, value: torch.Tensor, reward: torch.Tensor, discount: torch.Tensor,
             trunc: torch.Tensor, next_value: torch.Tensor) -> None:
         """Write step t for all N envs (each argument has leading dim N). priv is ignored unless
         store_priv."""
-        raise NotImplementedError
+        self.actor[t] = torch.as_tensor(actor)
+        if self.store_priv:
+            self.priv[t] = torch.as_tensor(priv)
+        self.action[t] = torch.as_tensor(action)
+        self.logp[t] = torch.as_tensor(logp)
+        self.value[t] = torch.as_tensor(value)
+        self.reward[t] = torch.as_tensor(reward)
+        self.discount[t] = torch.as_tensor(discount)
+        self.trunc[t] = torch.as_tensor(trunc)
+        self.next_value[t] = torch.as_tensor(next_value)
 
     def flat(self) -> dict[str, torch.Tensor]:
         """All T * N samples as a batch dict (see module docstring for keys)."""
-        raise NotImplementedError
+        tn = self.n_steps * self.n_envs
+        d = {"actor": self.actor.reshape(tn, self.cache_size, ACTOR_DIM)}
+        if self.store_priv:
+            d["priv"] = self.priv.reshape(tn, self.cache_size, PRIV_DIM)
+        d.update(action=self.action.reshape(tn), logp=self.logp.reshape(tn), value=self.value.reshape(tn),
+                 advantage=self.advantage.reshape(tn))
+        d["return"] = self.ret.reshape(tn)
+        return d
 
     def minibatches(self, size: int, generator: torch.Generator | None = None) -> Iterator[dict[str, torch.Tensor]]:
         """Shuffled minibatches covering every sample exactly once (last one may be smaller)."""
-        raise NotImplementedError
+        flat = self.flat()
+        perm = torch.randperm(self.n_steps * self.n_envs, generator=generator).to(self.device)
+        for idx in perm.split(size):
+            yield {k: v[idx] for k, v in flat.items()}
 
     def sample(self, size: int, generator: torch.Generator | None = None) -> dict[str, torch.Tensor]:
         """Random batch of `size` samples without replacement (used for gradient variance)."""
-        raise NotImplementedError
+        tn = self.n_steps * self.n_envs
+        if size > tn:
+            raise ValueError(f"sample size {size} > buffer size {tn}")
+        idx = torch.randperm(tn, generator=generator)[:size].to(self.device)
+        return {k: v[idx] for k, v in self.flat().items()}
 
 
 def compute_advantages(buf: RolloutBuffer, lam: float, reward_scale: float = 1.0) -> None:
@@ -83,7 +113,14 @@ def compute_advantages(buf: RolloutBuffer, lam: float, reward_scale: float = 1.0
     With lam = 1, gae_t = G_t - V(s_t) (Monte Carlo return, bootstrapped only at truncation or the
     end of the rollout), so the critic acts purely as a baseline.
     """
-    raise NotImplementedError
+    r = reward_scale * buf.reward
+    delta = r + buf.discount * buf.next_value - buf.value
+    carry = buf.discount * lam * (~buf.trunc).float()
+    gae = torch.zeros(buf.n_envs, dtype=torch.float32, device=buf.device)
+    for t in reversed(range(buf.n_steps)):
+        gae = delta[t] + carry[t] * gae
+        buf.advantage[t] = gae
+    buf.ret.copy_(buf.advantage + buf.value)
 
 
 class PPOAgent:
