@@ -1,11 +1,32 @@
 # Shared settings; cache size, critic, and seed are passed on the command line.
-trace: data/synthetic.npz
-episode_len: 20000
+# Traces live at sim.traces.trace_path(C) = data/trace_c{C}_s0.npz (generated if missing).
+trace_len: 2000000          # requests per generated trace
+episode_len: 20000          # requests per episode
 n_envs: 32
-lam: 1.0
+
+total_decisions:            # training budget per run (eviction decisions), per cache size
+  64: 2000000               # provisional: set from scripts/bench_env.py
+  256: 2000000
+  1024: 2000000
+
+model:
+  hidden: 64                # width of every MLP layer (actor and critics are the same size)
+
 ppo:
-  lr: 3.0e-4
-  clip: 0.2
+  rollout_decisions: 8192   # decisions per update across all envs (32 envs x 256 steps)
   epochs: 4
   minibatch: 2048
-  rollout_decisions: 8192
+  clip: 0.2
+  lam: 1.0                  # 1 = critic is a pure baseline (unbiased gradient)
+  actor_lr: 3.0e-4
+  critic_lr: 3.0e-4
+  entropy_coef: 0.01        # multiplies entropy / log(C), so it means the same at every C
+  max_grad_norm: 0.5
+
+log:
+  eval_every: 10            # updates between evaluations on the fixed eval windows
+  eval_episodes: 8
+  gradvar_every: 25         # updates between gradient-variance measurements
+  gradvar_batches: 16
+  gradvar_batch_size: 2048
+  checkpoint_every: 50
