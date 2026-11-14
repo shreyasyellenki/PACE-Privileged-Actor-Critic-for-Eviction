@@ -1,0 +1,253 @@
+# PACE: Project Design
+
+**Question:** does a PPO critic that sees each cached page's next-use time
+(Belady's information) make learning cache eviction faster?
+
+- **H1:** lower policy-gradient variance
+- **H2:** fewer steps to a target miss ratio
+- **H3:** the speedup grows with cache size (longer reward delay)
+
+The actor never sees the future, so the learned policy is still deployable.
+Simulator details: [`sim/DESIGN.md`](sim/DESIGN.md).
+
+---
+
+## 1. Big picture
+
+How the pieces connect, grouped by owner.
+
+```mermaid
+flowchart TB
+    subgraph SIM["sim/ · Person A"]
+        T["Trace<br/>requests + next_use"]
+        E["CacheEnv<br/>the simulator"]
+        B["Baselines<br/>LRU · LFU · Random · Belady"]
+    end
+    subgraph AGENT["agent/ppo.py + train.py · Person B"]
+        P["PPO<br/>actor + critic"]
+    end
+    subgraph MEAS["metrics + scripts · Person C"]
+        M["Metrics<br/>gradient variance<br/>explained variance"]
+        V["Evaluate<br/>miss ratio vs target"]
+        F["Plots"]
+    end
+
+    T --> E
+    T --> B
+    E -- "obs, reward" --> P
+    P -- "slot to evict" --> E
+    P -- "training stats" --> M
+    P -- "checkpoints" --> V
+    B -- "baseline miss ratios" --> V
+    M --> F
+    V --> F
+
+    classDef sim fill:#dbeafe,stroke:#2563eb,color:#000
+    classDef agent fill:#dcfce7,stroke:#16a34a,color:#000
+    classDef meas fill:#fef3c7,stroke:#d97706,color:#000
+    class T,E,B sim
+    class P agent
+    class M,V,F meas
+```
+
+---
+
+## 2. What a step is
+
+The agent acts **only on a miss when the cache is full**. Everything else
+is handled by the simulator.
+
+```mermaid
+flowchart TB
+    R["Next request"] --> Q1{"In cache?"}
+    Q1 -- "yes" --> H["Hit<br/>update page stats"]
+    Q1 -- "no" --> Q2{"Cache full?"}
+    Q2 -- "no" --> I["Insert into<br/>free slot"]
+    Q2 -- "yes" --> S["STEP<br/>agent picks a slot to evict"]
+    S --> X["Evict + insert<br/>return obs, reward, dt"]
+    H --> R
+    I --> R
+    X --> R
+
+    classDef step fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#000
+    class S step
+```
+
+Example with 3 slots:
+
+```
+request:  A     B     C     A     D      B     E
+          fill  fill  fill  hit   STEP   hit   STEP
+```
+
+---
+
+## 3. Who sees what
+
+The env always returns both parts. The training code decides who gets `priv`.
+
+```mermaid
+flowchart LR
+    PAST["obs['actor']<br/>PAST<br/>recency · age · frequency"]
+    FUT["obs['priv']<br/>FUTURE<br/>next-use distance · dead · Belady rank"]
+
+    ACT["Actor<br/>picks the slot<br/>(deployed)"]
+    SC["Standard critic<br/>V(s)"]
+    PC["Privileged critic<br/>V(s, future)"]
+
+    PAST --> ACT
+    PAST --> SC
+    PAST --> PC
+    FUT --> PC
+
+    classDef past fill:#dbeafe,stroke:#2563eb,color:#000
+    classDef fut fill:#fee2e2,stroke:#dc2626,color:#000
+    classDef net fill:#f3f4f6,stroke:#6b7280,color:#000
+    class PAST past
+    class FUT fut
+    class ACT,SC,PC net
+```
+
+| | Actor | Standard critic | Privileged critic |
+|---|---|---|---|
+| Sees past (`actor`) | yes | yes | yes |
+| Sees future (`priv`) | **never** | no | yes |
+| Output | probability per slot | V(s) | V(s, future) |
+| Kept after training | yes | no | no |
+
+Both critics have the same size. The **only** difference is the input.
+
+---
+
+## 4. Reward and discounting
+
+Every miss costs -1, discounted by **time in requests**, not by steps.
+
+```
+time (requests) ─────────────────────────────────────────▶
+      step k                                  next miss
+        │◀──────────────── dt ─────────────────▶│
+
+reward   = -gamma ** dt     a later miss costs less
+discount =  gamma ** dt     multiply the next value by this
+gamma    =  1 - 1/4096      same for every cache size
+```
+
+| Next miss after | Reward |
+|---|---|
+| 5 requests | -0.999 (bad eviction) |
+| 2000 requests | -0.61 (good eviction) |
+
+Why: with a full cache every miss is a step, so plain "-1 per step" is the
+same for every action and the agent learns nothing.
+
+---
+
+## 5. Training loop
+
+One PPO iteration. Repeat until the step budget is used.
+
+```mermaid
+flowchart TB
+    S1["1 · Collect rollout<br/>16 envs × 512 steps<br/>store obs, slot, reward, discount"]
+    S2["2 · Critic scores each state<br/>V(s)"]
+    S3["3 · Advantages<br/>A = G − V(s)<br/>G uses discount = γ^dt"]
+    S4["4 · Update<br/>actor: clipped policy gradient<br/>critic: fit V(s) to G"]
+    S1 --> S2 --> S3 --> S4
+    S4 -- "next iteration" --> S1
+```
+
+Rules for `ppo.py`:
+
+- Use `discount` from the env, not a fixed gamma.
+- Episodes are **truncated**: bootstrap with `discount * V(final_obs)`.
+- Main runs use lambda = 1, so the critic is a pure baseline and the gradient stays unbiased.
+
+---
+
+## 6. Measurement
+
+What is measured during training, and where it goes.
+
+```mermaid
+flowchart TB
+    TR["Training run"]
+    TR -- "every update" --> XV["Explained variance<br/>1 − Var(G − V) / Var(G)"]
+    TR -- "every 25 updates" --> GV["Gradient variance<br/>freeze, 16 batches"]
+    TR -- "every 10 updates" --> EV["Evaluate actor<br/>fixed eval windows"]
+    BL["Baselines<br/>same eval windows"] --> TG["Target miss ratio"]
+    EV --> ST["Steps to target"]
+    TG --> ST
+    XV --> CSV[("runs/critic_cC_sSEED.csv")]
+    GV --> CSV
+    EV --> CSV
+    ST --> CSV
+```
+
+| Metric | Answers |
+|---|---|
+| Gradient variance | H1 |
+| Steps to target (speedup = standard / privileged) | H2 |
+| Speedup vs cache size | H3 |
+| Explained variance | Does the critic use `priv`? |
+| Miss ratio, gap closed vs LRU and Belady | Overall quality |
+
+---
+
+## 7. Experiments
+
+**18 runs** = 2 critics × 3 cache sizes (64, 256, 1024) × 3 seeds.
+
+```mermaid
+flowchart LR
+    G["1 · Generate traces<br/>one per cache size"] --> BL["2 · Run baselines<br/>fix the target"]
+    BL --> SW["3 · sweep.sh<br/>18 training runs"]
+    SW --> PL["4 · plot.py<br/>figures"]
+```
+
+Figures: learning curves per cache size, gradient variance over training, speedup vs cache size.
+
+---
+
+## 8. Interfaces between teammates
+
+Agree on these first, then everyone works in parallel against fakes.
+
+```mermaid
+flowchart LR
+    A["Person A<br/>sim/"]
+    B["Person B<br/>ppo.py · train.py"]
+    C["Person C<br/>metrics · eval · plots"]
+    A -- "env API" --> B
+    A -- "eval windows + baselines" --> C
+    B -- "CSV logs + checkpoints" --> C
+
+    classDef a fill:#dbeafe,stroke:#2563eb,color:#000
+    classDef b fill:#dcfce7,stroke:#16a34a,color:#000
+    classDef c fill:#fef3c7,stroke:#d97706,color:#000
+    class A a
+    class B b
+    class C c
+```
+
+| From → To | Contract |
+|---|---|
+| A → B | `reset() -> obs, info` · `step(slot) -> obs, reward, terminated, truncated, info` · `ACTOR_DIM`, `PRIV_DIM` |
+| A → C | `eval_starts(n)` · `info["episode"]["miss_ratio"]` · `evaluate(trace, C, policy)` |
+| B → C | one CSV per run · checkpoints in `runs/*.pt` |
+
+---
+
+## 9. Repo layout
+
+```
+sim/        traces.py, cache_env.py, policies.py, DESIGN.md
+agent/      ppo.py, metrics.py
+scripts/    train.py, evaluate.py, plot.py, sweep.sh
+tests.py    correctness checks
+config.yaml shared settings
+data/       traces (gitignored)
+runs/       logs, checkpoints (gitignored)
+```
+
+Run from the repo root: `python -m scripts.train --critic privileged --cache-size 64 --seed 0`
