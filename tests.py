@@ -342,6 +342,26 @@ def test_priv_features_match_definition():
             break
 
 
+def test_actor_features_match_definition():
+    """actor = log1p(raw) / log1p(4C), on priv's scale, and the scale depends only on C."""
+    env = CacheEnv(gen_trace(), C, episode_len=5_000)
+    obs, _ = env.reset(seed=0)
+    scale = np.log1p(4 * C)
+    for _ in range(50):
+        t = env.t
+        raw = np.stack([t - env.last_access, t - env.insert_time, env.hits,
+                        env.total_requests, env.reuse_gap], axis=1)
+        assert np.allclose(obs["actor"], np.log1p(raw) / scale, atol=1e-6)
+        assert (obs["actor"] >= 0).all()
+        obs, _, _, trunc, _ = env.step(lru(env))
+        if trunc:
+            break
+    # neither the priv horizon nor the episode length changes what the actor sees
+    a = CacheEnv(gen_trace(), C, episode_len=5_000).reset(start=500)[0]["actor"]
+    b = CacheEnv(gen_trace(), C, episode_len=6_000, horizon=10 * C).reset(start=500)[0]["actor"]
+    assert np.array_equal(a, b)
+
+
 def test_reward_depends_on_the_action():
     """Guards against the constant -1 trap: a good eviction must never get a worse reward than a bad one,
     and must be strictly better in some states."""

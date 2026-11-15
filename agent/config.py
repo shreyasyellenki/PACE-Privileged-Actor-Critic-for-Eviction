@@ -9,7 +9,7 @@ REQUIRED_KEYS = {
     "": ("trace_len", "episode_len", "n_envs", "total_decisions", "model", "ppo", "log"),
     "model": ("hidden",),
     "ppo": ("rollout_decisions", "epochs", "minibatch", "clip", "lam", "actor_lr", "critic_lr",
-            "entropy_coef", "max_grad_norm"),
+            "value_norm", "value_norm_rate", "entropy_coef", "max_grad_norm"),
     "log": ("eval_every", "eval_episodes", "gradvar_every", "gradvar_batches", "gradvar_batch_size",
             "checkpoint_every"),
 }

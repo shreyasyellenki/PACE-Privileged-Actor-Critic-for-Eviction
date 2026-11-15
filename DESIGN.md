@@ -119,9 +119,9 @@ Both critics have the same size. The **only** difference is the input.
 
 ### Actor features (`obs["actor"]`, past only)
 
-Seen by the actor and both critics.
+Seen by the actor and both critics. Each value below is divided by `log1p(4C)`.
 
-| Feature | Value | What it means | Why it helps |
+| Feature | Value (÷ `log1p(4C)`) | What it means | Why it helps |
 |---|---|---|---|
 | recency | `log1p(t - last_access)` | How long since the page was last used | Recently used pages are often used again (what LRU uses) |
 | age | `log1p(t - insert_time)` | How long the page has been in the cache | An old page with no hits is probably junk |
@@ -131,6 +131,20 @@ Seen by the actor and both critics.
 
 `log1p` keeps large time values on a small, smooth scale. The last two features
 give the actor the history ARC uses, so ARC's gain over LRU is learnable.
+
+**Why divide by `log1p(4C)`.** Raw `log1p` values sit around 4 to 7 (std about 1.2), while the
+`priv` features are in [0, 1]. With past features that much larger, the privileged critic was slow
+to learn to use `priv`. Dividing by `log1p(4C)`, the same reference the `priv` distance uses, puts
+both on a similar scale: 1.0 means "4C requests ago" for past features and "4C requests from now"
+for the next-use distance. Values are usually in [0, 1.6]; they are not clipped, so nothing is lost.
+This is a fixed rescaling, not mean-0 / std-1 normalization (`frequency`, for example, stays small
+because most cached pages have no hits). The divisor depends only on C, never on the `priv` horizon
+or the episode length, so the actor always sees the same scale in training and evaluation.
+
+| C = 64 (random policy) | recency mean / std | reuse gap mean / std | `priv` std |
+|---|---|---|---|
+| raw `log1p` | 3.88 / 1.22 | 6.24 / 1.54 | 0.19 to 0.46 |
+| ÷ `log1p(4C)` | 0.70 / 0.22 | 1.13 / 0.28 | (unchanged) |
 
 ### Privileged features (`obs["priv"]`, future)
 
@@ -189,6 +203,8 @@ flowchart TB
 Rules for `ppo.py`:
 
 - Use `discount` from the env, not a fixed gamma.
+- Value normalization: returns barely vary between states (about -0.607 ± 0.008), so both critics predict
+  `(G - mean) / std` and PPO converts back to real units; see [`agent/DESIGN.md`](agent/DESIGN.md).
 - Episodes are **truncated**: bootstrap with `discount * V(final_obs)`.
 - Main runs use lambda = 1 (no bootstrapping inside a rollout), but targets still bootstrap from V at the
   rollout end, so the critic is also a bootstrap target, not only a baseline; see [`agent/DESIGN.md`](agent/DESIGN.md).
@@ -221,6 +237,25 @@ flowchart TB
 | Speedup vs cache size | H3 |
 | Explained variance | Does the critic use `priv`? |
 | Miss ratio, gap closed vs LRU and Belady | Overall quality |
+
+`scripts/evaluate.py` computes these, using the same eval windows and settings as the in-training eval:
+
+```bash
+python -m scripts.evaluate baselines                     # runs/baselines.csv: LRU, LFU, ARC, Random, Belady per C
+python -m scripts.evaluate checkpoint runs/*.pt          # greedy miss ratio of saved actors
+python -m scripts.evaluate summary --runs-dir runs       # runs/summary.csv + per-C table and speedup
+```
+
+| Summary value | Definition |
+|---|---|
+| steps to target | decisions until the run **reaches the target and stays there**: the first eval after which the mean of the last 3 evals is <= target at every later eval (`--rule first` counts the first time instead; `--smooth` sets the 3) |
+| speedup | mean steps to target, standard / privileged, per C; a run that never reaches the target counts as its full budget, so the speedup is then only a bound |
+| gap closed | `(LRU - m) / (LRU - Belady)`, with `m` the mean of the last 3 evals: 0 = LRU, 1 = Belady |
+| AUC | mean eval miss ratio over all evals (area under the learning curve; lower = learned faster) |
+
+**Why "stays".** Greedy evals are noisy early, and a run can dip below the target and then get worse:
+one C = 64 run was below target for three evals around update 30, then stayed near 0.56 (worse than
+LRU) for the rest of training. Counting the first crossing would credit it with reaching the target.
 
 **Why the target uses ARC, not Belady:** Belady sees the future, so a target near it may be
 unreachable for our past-only actor. ARC is past-only and clearly beats LRU on our traces,

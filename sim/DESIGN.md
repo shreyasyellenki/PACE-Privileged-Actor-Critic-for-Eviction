@@ -140,10 +140,13 @@ flowchart LR
     class FUT fut
 ```
 
-| Part | Features | Seen by |
-|---|---|---|
-| `actor` (past) | recency, age, frequency, total requests, reuse gap | actor + both critics |
-| `priv` (future) | next-use distance, dead, Belady rank | privileged critic **only** |
+| Part | Features | Scale | Seen by |
+|---|---|---|---|
+| `actor` (past) | recency, age, frequency, total requests, reuse gap | `log1p(x) / log1p(4C)`, usually [0, 1.6] | actor + both critics |
+| `priv` (future) | next-use distance, dead, Belady rank | [0, 1] | privileged critic **only** |
+
+The actor features are divided by `log1p(4C)` (`actor_scale(C)` in `cache_env.py`) so past and
+future features are on a similar scale; the divisor depends only on C, not on `horizon` or `episode_len`.
 
 What each feature means and why it helps: see
 [Who sees what](../DESIGN.md#3-who-sees-what) in the project design doc.
@@ -222,6 +225,7 @@ Run with `python tests.py`. Main checks:
 - [x] ARC stays in sync with the cache, and resists scans
 - [x] ARC clearly beats LRU at C = 64, 256, 1024 (past-only room to learn)
 - [x] history features match a direct count over the trace
+- [x] actor features equal `log1p(raw) / log1p(4C)`; `horizon` and `episode_len` don't change them
 - [x] same past with a different future gives identical actor obs
 - [x] rewards differ between actions (no constant -1)
 - [ ] changing `priv` does not change the actor's output (needs the networks, goes with `ppo.py`)

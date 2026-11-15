@@ -11,7 +11,7 @@ Simulator details: [`sim/DESIGN.md`](../sim/DESIGN.md). Project goals: [`DESIGN.
 | `agent/networks.py` | `SlotEncoder`, `Actor`, the `Critic` base class, `StandardCritic`, the `CRITICS` registry |
 | `agent/ppo.py` | `RolloutBuffer`, `compute_advantages`, `PPOAgent` (act, collect, update, hooks) |
 | `agent/config.py` | `load_config` / `validate_config` for `config.yaml` |
-| `agent/metrics.py` | Person C: `explained_variance`, `gradient_variance` (stub for now; `train.py` falls back to local copies) |
+| `agent/metrics.py` | Person C: `explained_variance`, `gradient_variance` (imported by `train.py`) |
 | `scripts/train.py` | One run = one (critic, cache size, seed); writes a CSV and a checkpoint to `--out-dir` (default `runs/`) |
 | `scripts/bench_env.py` | Throughput benchmark: env steps/s, network cost, estimated training time per budget |
 | `tests_agent/` | pytest checks, one file per task (`conftest.py` holds shared fixtures) |
@@ -85,7 +85,8 @@ This is mathematically identical to `head(concat(slot_emb_i, pooled))` and about
 | `uses_priv` | class attribute; if True the trainer passes `priv_obs`, else `None` |
 | `__init__(hidden)` | only `hidden`, so every critic is built the same way and has the same width |
 | `forward(actor_obs, priv_obs)` | returns value `[B]`; `priv_obs` is `None` when `uses_priv` is False |
-| units | values are in **scaled** return units (`return * (1 - gamma)`, about -0.5) |
+| units | the output is in **scaled** return units (`return * (1 - gamma)`, about -0.5), or with `ppo.value_norm` in **normalized** units `z = (value - mean) / std`; `PPOAgent` converts back, so every value it stores or uses is in scaled units |
+| `output_layer()` | the final `Linear(..., 1)`; default `self.head[-1]`. Value normalization rescales it |
 
 `CRITICS` maps names to classes (`{"standard": StandardCritic}`); `make_critic(name, hidden)` builds
 one and raises `ValueError` listing valid names. `PPOAgent` builds its critic this way, creates the
@@ -184,7 +185,25 @@ equal `G - V`. A truncated step has reward 0 because the episode ended before an
 
 **Update.** `epochs` passes over shuffled minibatches of size `minibatch`. Actor loss: clipped
 surrogate plus `entropy_coef * entropy / log(C)`, with advantages normalized per minibatch.
-Critic loss: MSE(value, return).
+Critic loss: MSE(value, return), or with value normalization MSE(z, (return - mean) / std).
+
+**Value normalization (`ppo.value_norm`, on by default).** Returns barely vary between states: on
+C = 64 with a random policy they are about -0.607 with std 0.0076, because each return averages the
+misses over about 4096 requests. Predicting them directly needs about 1% precision, and neither critic
+managed it (explained variance stayed below 0 for whole runs). With value normalization:
+
+- A `ValueNormalizer` keeps a running mean and std of the return targets: each `update()` moves them
+  `value_norm_rate` (0.1) of the way toward this rollout's; the first rollout sets them.
+- The critic predicts `z = (G - mean) / std` (about +-1). `act()` and `value()` return
+  `mean + std * z`, so values, bootstraps, advantages and explained variance are all in scaled units as before.
+- When the statistics change, `preserve_outputs` rescales the critic's last layer
+  (`W <- W s_old / s_new`, `b <- (s_old b + m_old - m_new) / s_new`) so every real-unit value is unchanged (PopArt).
+- The logged `value_loss` stays in scaled units (`z` loss times `std**2`), so it compares with older runs.
+- Checkpoints store the statistics; loading one with the other `value_norm` setting raises. Configs or
+  checkpoints without the key mean "off".
+
+It changes only the critic's internal units: the rewards, the actor's update and the fairness of the
+comparison (both critics get it) are unchanged.
 
 - **Clip only.** KL and clipfrac are logged but never stop an epoch early, so both critics get
   exactly the same number of gradient steps.
@@ -208,9 +227,12 @@ ev = explained_variance(agent.buffer.value, agent.buffer.ret)               # do
 miss = sim.policies.evaluate(trace, C, agent.as_policy(), n_episodes=8)      # same windows as baselines
 ```
 
-Metric signatures for `agent/metrics.py`: `explained_variance(values, returns) -> float` and
-`gradient_variance(agent, n_batches=16, batch_size=2048) -> float`. `train.py` imports them from
-`agent.metrics` once Person C defines them; until then (`ImportError`) it uses local fallbacks.
+Metrics in `agent/metrics.py` (imported by `train.py`; its local fallbacks only run if the import fails):
+
+| Function | Returns | Notes |
+|---|---|---|
+| `explained_variance(values, returns)` | `1 - Var(G - V) / Var(G)` over all elements | 1 = perfect, 0 = no better than the mean return, < 0 = worse than the mean; nan if `Var(G) = 0`. A constant offset in V does not count, so it measures per-state accuracy only |
+| `gradient_variance(agent, n_batches=16, batch_size=2048)` | trace of the policy-gradient covariance over `n_batches` random minibatches | raw advantages, so it scales with advantage size squared and depends on the current policy: compare runs at the same update index and `batch_size`; needs `n_batches >= 2` |
 
 **Batch dict keys** (from `RolloutBuffer.minibatches` / `sample`, flattened over `[T, N]`):
 
@@ -256,6 +278,7 @@ Cache size, critic, and seed come from the command line; everything else is here
 | `ppo.epochs`, `ppo.minibatch` | passes over each rollout; samples per gradient step |
 | `ppo.clip`, `ppo.lam` | PPO ratio clip; GAE lambda (1 = no bootstrap inside a rollout; see "Why `lam = 1`") |
 | `ppo.actor_lr`, `ppo.critic_lr` | Adam learning rates of the two optimizers |
+| `ppo.value_norm`, `ppo.value_norm_rate` | critic predicts normalized returns (see "Value normalization"); weight of each rollout in the running mean / std |
 | `ppo.entropy_coef` | multiplies `entropy / log(C)` |
 | `ppo.max_grad_norm` | grad-norm clip, applied to each network |
 | `log.eval_every`, `log.eval_episodes` | updates between evaluations; eval windows per evaluation |
@@ -285,8 +308,9 @@ python -m scripts.bench_env            # throughput: env, networks, estimated ti
   Use `rollout_miss_ratio` for early trends.
 - **`gamma = 1 - 1/4096` learns slowly.** With the current rollout shape, early updates are small and
   noisy (KL about 1e-4 to 1e-3; entropy stays above 0.85 of `log C` after 60 updates at C = 8).
-  With `gamma = 1 - 1/64` the same code reliably beats LRU (4/4 seeds reach greedy 0.46 to 0.50 vs
-  LRU 0.60, ARC about 0.45), which is what the slow test checks.
+  With `gamma = 1 - 1/64` the same code reliably beats LRU (4/4 seeds reach greedy 0.46 to 0.48 vs
+  LRU 0.60, ARC about 0.45, with the actor features divided by `log1p(4C)`, both with and without
+  value normalization; before the rescaling, 0.46 to 0.50), which is what the slow test checks.
 - **MPS crashes** on torch 2.15 / macOS 14.6. On the M4 use `--device cpu`; run C = 1024 on the cluster (cuda).
 - **Throughput** (`scripts/bench_env.py`, M4 CPU, before the split head layer): the network update
   dominates; C = 1024 took about 66 s per 8192-decision update (actor head now ~2.2x faster); env <= 7%.
@@ -306,6 +330,12 @@ Run with `python -m pytest tests_agent -q`. Main checks:
 - [x] `act` log-probs match the actor; `next_value == V(final_obs)` on truncated steps; first minibatch has ratio 1
 - [x] `policy_gradient` changes no weights; `as_policy` works with `evaluate`; `state_dict` round-trips
 - [x] a privileged critic plugs in by registration alone (`PrivProbeCritic`): `priv` is stored, routed, and trained on
+- [x] value normalization: statistics set by the first rollout then a moving average; `preserve_outputs` leaves every
+  real-unit value unchanged (both critics); a ±0.006 target is fit with explained variance > 0.8 normalized vs < 0.3 direct;
+  logged value loss in real units; checkpoints round-trip, a value_norm mismatch raises, old checkpoints load
 - [x] (slow) at C = 8 with `gamma = 1 - 1/64`, rollout miss ratio falls and the greedy policy beats LRU
 - [x] `train.py`: CSV has exactly `COLUMNS`, checkpoint loads; same seed, same rows; unknown `--critic` rejected
 - [x] `train.py`: missing trace is generated; `bootstrap_weight` on a hand-built buffer; local metric fallbacks
+- [x] `metrics.py`: explained variance is 1 / 0 / < 0 / nan at its reference points and ignores shape and a constant
+  offset; gradient variance is finite, changes no weights, grows exactly 4x when advantages double, and is 0 for zero
+  advantages; `train.py` imports these, not its fallbacks

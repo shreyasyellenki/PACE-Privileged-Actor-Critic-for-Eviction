@@ -26,12 +26,16 @@ from sim.traces import Trace
 
 # Feature layout. Import these in networks instead of hard-coding sizes.
 #
-# Actor features (past only; actor + both critics). All are log1p(...):
+# Actor features (past only; actor + both critics). All are log1p(x) / log1p(4C):
 #   recency         t - last_access     how long since the page was used (LRU signal)
 #   age             t - insert_time     how long it has been cached (old + no hits = junk)
 #   frequency       hits                hits since insertion (resets on eviction)
 #   total_requests  total_requests      requests this episode, kept across evictions (popular vs scan)
 #   reuse_gap       reuse_gap           gap before the request that inserted it (fast returners return fast)
+# Dividing by log1p(4C) (the same scale as priv's next_use_dist) puts past and future features on a
+# similar scale (raw log1p values are ~4-7 vs priv's [0, 1], which slows learning to use priv).
+# Values are >= 0 and usually <= ~1.6 (1 = 4C requests); not clipped, so no information is lost.
+# The scale depends only on C, never on `horizon` or episode_len, so the actor's inputs are fixed.
 ACTOR_FEATURES = ("recency", "age", "frequency", "total_requests", "reuse_gap")
 #
 # Privileged features (future; privileged critic ONLY). d = slot_next - t, H = horizon:
@@ -41,6 +45,11 @@ ACTOR_FEATURES = ("recency", "age", "frequency", "total_requests", "reuse_gap")
 PRIV_FEATURES = ("next_use_dist", "dead", "belady_rank")
 ACTOR_DIM = len(ACTOR_FEATURES)
 PRIV_DIM = len(PRIV_FEATURES)
+
+
+def actor_scale(cache_size: int) -> float:
+    """Divisor for the actor features: log1p(4C)."""
+    return float(np.log1p(4 * cache_size))
 
 DEFAULT_GAMMA = 1 - 1 / 4096  # per REQUEST, same for every cache size
 
@@ -55,8 +64,8 @@ class CacheEnv:
     """One cache, one episode at a time.
 
     Observation (dict of float32 numpy arrays):
-        obs["actor"]: [C, ACTOR_DIM]  past info only   -> actor and standard critic
-        obs["priv"]:  [C, PRIV_DIM]   future info      -> privileged critic ONLY
+        obs["actor"]: [C, ACTOR_DIM]  past info only   -> actor and both critics   (log1p(x) / log1p(4C))
+        obs["priv"]:  [C, PRIV_DIM]   future info      -> privileged critic ONLY  ([0, 1])
 
     Reward and discounting (time measured in requests, not steps):
         dt       = requests from this step's miss to the next miss
@@ -88,6 +97,7 @@ class CacheEnv:
         self.split = split
         self.gamma = gamma
         self.horizon = horizon or 4 * cache_size
+        self._actor_scale = actor_scale(cache_size)
         self.rng = np.random.default_rng()  # also used by the Random baseline
 
         self._lo, self._hi = trace.split_range(split)
@@ -178,7 +188,8 @@ class CacheEnv:
                           np.log1p(t - self._insert_time),
                           np.log1p(self._hits),
                           np.log1p(self._total),
-                          np.log1p(self._reuse_gap)], axis=1).astype(np.float32)
+                          np.log1p(self._reuse_gap)], axis=1) / self._actor_scale
+        actor = actor.astype(np.float32)
 
         d = self._slot_next - t
         rank = np.argsort(np.argsort(d, kind="stable"), kind="stable") / max(C - 1, 1)

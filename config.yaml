@@ -20,6 +20,8 @@ ppo:
   lam: 1.0                  # 1 = critic is a pure baseline (unbiased gradient)
   actor_lr: 3.0e-4
   critic_lr: 3.0e-4
+  value_norm: true          # critic predicts (return - mean) / std; values PPO uses stay in real units
+  value_norm_rate: 0.1      # weight of each new rollout in the running mean / std of return targets
   entropy_coef: 0.01        # multiplies entropy / log(C), so it means the same at every C
   max_grad_norm: 0.5
 

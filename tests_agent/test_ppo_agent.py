@@ -149,6 +149,28 @@ def test_privileged_critic_plugs_in(small_cfg, tiny_trace, priv_critic):
     assert np.isfinite(agent.update()["value_loss"])
 
 
+def test_real_privileged_critic_trains_end_to_end(small_cfg, tiny_trace):
+    """The registered "privileged" critic: priv is stored and routed, the update trains it, its
+    values depend on the stored priv, and a checkpoint round-trips."""
+    agent, venv, obs = make(small_cfg, tiny_trace, critic="privileged")
+    assert isinstance(agent.critic, networks.PrivilegedCritic)
+    before = [p.clone() for p in agent.critic.parameters()]
+    agent.collect_rollout(venv, obs)
+    assert agent.buffer.priv is not None and agent.buffer.priv.abs().sum() > 0
+    stats = agent.update()
+    assert all(np.isfinite(v) for v in stats.values())
+    assert any(not torch.equal(b, a) for b, a in zip(before, agent.critic.parameters()))
+    flat = agent.buffer.flat()
+    actor_obs, priv_obs = agent.critic_inputs(flat)
+    with torch.no_grad():
+        assert not torch.allclose(agent.critic(actor_obs, priv_obs),
+                                  agent.critic(actor_obs, priv_obs[torch.randperm(len(priv_obs))]))
+    other = PPOAgent(C, "privileged", small_cfg)
+    other.load_state_dict(copy.deepcopy(agent.state_dict()))
+    with torch.no_grad():
+        assert torch.equal(agent.critic(actor_obs, priv_obs), other.critic(actor_obs, priv_obs))
+
+
 def test_as_policy_works_with_evaluate(small_cfg, tiny_trace):
     agent, _, _ = make(small_cfg, tiny_trace)
     policy = agent.as_policy()

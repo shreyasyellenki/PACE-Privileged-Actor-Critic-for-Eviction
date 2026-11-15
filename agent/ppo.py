@@ -123,6 +123,67 @@ def compute_advantages(buf: RolloutBuffer, lam: float, reward_scale: float = 1.0
     buf.ret.copy_(buf.advantage + buf.value)
 
 
+class ValueNormalizer:
+    """Running mean / std of the critic's return targets (value normalization, as in PopArt).
+
+    Returns vary very little between states (std ~0.008 around a mean ~ -0.6 in scaled units), so a
+    critic predicting them directly needs ~1% precision. With value normalization the critic predicts
+    z = (G - mean) / std, which varies by about +-1, and every value PPO uses is V = mean + std * z.
+
+    update(returns) moves the statistics toward this rollout's (exponential moving average with
+    weight `rate`; the first call sets them directly) and returns the old (mean, std), so the agent
+    can rescale the critic's last layer and keep its outputs in real units unchanged.
+    """
+
+    def __init__(self, rate: float = 0.1, eps: float = 1e-6, device: str | torch.device = "cpu"):
+        if not 0 < rate <= 1:
+            raise ValueError(f"value_norm_rate must be in (0, 1], got {rate}")
+        self.rate, self.eps = rate, eps
+        f64 = dict(dtype=torch.float64, device=device)
+        self.mean, self.sq_mean = torch.zeros((), **f64), torch.ones((), **f64)   # start: mean 0, std 1
+        self.initialized = False
+
+    @property
+    def std(self) -> torch.Tensor:
+        return (self.sq_mean - self.mean ** 2).clamp(min=self.eps ** 2).sqrt()
+
+    def update(self, returns: torch.Tensor) -> tuple[float, float]:
+        """Fold in a batch of return targets; returns the (mean, std) from before the update."""
+        old = (self.mean.item(), self.std.item())
+        x = returns.detach().double().flatten()
+        m, sq = x.mean(), (x ** 2).mean()
+        w = 1.0 if not self.initialized else self.rate
+        self.mean = (1 - w) * self.mean + w * m
+        self.sq_mean = (1 - w) * self.sq_mean + w * sq
+        self.initialized = True
+        return old
+
+    def normalize(self, x: torch.Tensor) -> torch.Tensor:
+        return ((x.double() - self.mean) / self.std).to(x.dtype)
+
+    def denormalize(self, z: torch.Tensor) -> torch.Tensor:
+        return (z.double() * self.std + self.mean).to(z.dtype)
+
+    def state_dict(self) -> dict:
+        return {"mean": self.mean.item(), "sq_mean": self.sq_mean.item(), "initialized": self.initialized,
+                "rate": self.rate}
+
+    def load_state_dict(self, state: dict) -> None:
+        self.mean.fill_(state["mean"])
+        self.sq_mean.fill_(state["sq_mean"])
+        self.initialized, self.rate = state["initialized"], state["rate"]
+
+
+@torch.no_grad()
+def preserve_outputs(layer: torch.nn.Linear, old: tuple[float, float], new: tuple[float, float]) -> None:
+    """Rescale the critic's last layer after the statistics change from old = (mean, std) to new, so
+    mean_new + std_new * z_new == mean_old + std_old * z_old for every input (PopArt's "preserve
+    outputs"):  W <- W * std_old / std_new,   b <- (std_old * b + mean_old - mean_new) / std_new."""
+    (m0, s0), (m1, s1) = old, new
+    layer.weight.mul_(s0 / s1)
+    layer.bias.mul_(s0).add_(m0 - m1).div_(s1)
+
+
 class PPOAgent:
     """Actor + one critic (picked by name from agent.networks.CRITICS) + their optimizers.
 
@@ -143,6 +204,9 @@ class PPOAgent:
         self.critic: Critic = make_critic(critic_name, hidden).to(self.device)
         self.actor_opt = torch.optim.Adam(self.actor.parameters(), lr=p["actor_lr"], eps=1e-5)
         self.critic_opt = torch.optim.Adam(self.critic.parameters(), lr=p["critic_lr"], eps=1e-5)
+        # value normalization (fix for near-constant returns); off for configs/checkpoints without the key
+        self.value_norm: ValueNormalizer | None = (
+            ValueNormalizer(p.get("value_norm_rate", 0.1), device=self.device) if p.get("value_norm", False) else None)
         n_envs = cfg["n_envs"]
         self.buffer: RolloutBuffer = RolloutBuffer(p["rollout_decisions"] // n_envs, n_envs, cache_size,
                                                    self.critic.uses_priv, self.device)
@@ -161,18 +225,23 @@ class PPOAgent:
         critic sees priv."""
         return batch["actor"], (batch["priv"] if self.critic.uses_priv else None)
 
+    def _critic_value(self, actor: torch.Tensor, priv: torch.Tensor | None) -> torch.Tensor:
+        """Critic value in real (scaled return) units: the raw output, or mean + std * z with value_norm."""
+        out = self.critic(actor, priv)
+        return out if self.value_norm is None else self.value_norm.denormalize(out)
+
     @torch.no_grad()
     def act(self, obs: dict[str, np.ndarray]) -> dict[str, torch.Tensor]:
         """Sample one action per env. Returns {"action" [N] int64, "logp" [N], "value" [N]}."""
         actor, priv = self.obs_to_tensors(obs)
         dist = self.actor.dist(actor)
         action = dist.sample()
-        return {"action": action, "logp": dist.log_prob(action), "value": self.critic(actor, priv)}
+        return {"action": action, "logp": dist.log_prob(action), "value": self._critic_value(actor, priv)}
 
     @torch.no_grad()
     def value(self, obs: dict[str, np.ndarray]) -> torch.Tensor:
-        """Critic value [N] (scaled units) of a batch of env observations."""
-        return self.critic(*self.obs_to_tensors(obs))
+        """Critic value [N] (scaled units, also with value_norm) of a batch of env observations."""
+        return self._critic_value(*self.obs_to_tensors(obs))
 
     def collect_rollout(self, venv: VecCacheEnv, obs: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], list[dict]]:
         """Run T = buffer.n_steps steps in all envs, filling self.buffer.
@@ -203,13 +272,19 @@ class PPOAgent:
     def update(self) -> dict[str, float]:
         """compute_advantages, then `epochs` passes of shuffled minibatches:
             actor:  clipped surrogate + entropy_coef * entropy / log(C)   (advantages normalized per minibatch)
-            critic: MSE(value, return)
+            critic: MSE(value, return)   (with value_norm: MSE(z, (return - mean) / std), after the
+                    statistics are updated with this rollout's returns and the critic's last layer
+                    is rescaled so its real-unit outputs are unchanged)
         Returns averaged {"policy_loss", "value_loss", "entropy", "kl", "clipfrac"}; entropy is
-        normalized by log(C) (1 = uniform over slots).
+        normalized by log(C) (1 = uniform over slots); value_loss is always in real (scaled) units.
         After it returns, buffer.value / buffer.ret hold this rollout's values and returns (for
         explained variance)."""
         p = self.cfg["ppo"]
         compute_advantages(self.buffer, p["lam"], self.reward_scale)
+        vn = self.value_norm
+        if vn is not None:
+            old = vn.update(self.buffer.ret)
+            preserve_outputs(self.critic.output_layer(), old, (vn.mean.item(), vn.std.item()))
         log_c = float(np.log(self.cache_size))
         stats: dict[str, list[float]] = {k: [] for k in ("policy_loss", "value_loss", "entropy", "kl", "clipfrac")}
         for _ in range(p["epochs"]):
@@ -224,12 +299,14 @@ class PPOAgent:
                 entropy = dist.entropy().mean() / log_c
                 self._step(self.actor_opt, self.actor, policy_loss - p["entropy_coef"] * entropy)
 
-                value_loss = (self.critic(*self.critic_inputs(mb)) - mb["return"]).pow(2).mean()
+                pred = self.critic(*self.critic_inputs(mb))
+                target = mb["return"] if vn is None else vn.normalize(mb["return"])
+                value_loss = (pred - target).pow(2).mean()
                 self._step(self.critic_opt, self.critic, value_loss)
 
                 with torch.no_grad():
                     stats["policy_loss"].append(policy_loss.item())
-                    stats["value_loss"].append(value_loss.item())
+                    stats["value_loss"].append(value_loss.item() * (1.0 if vn is None else vn.std.item() ** 2))
                     stats["entropy"].append(entropy.item())
                     stats["kl"].append(((ratio - 1) - log_ratio).mean().item())
                     stats["clipfrac"].append(((ratio - 1).abs() > p["clip"]).float().mean().item())
@@ -265,17 +342,25 @@ class PPOAgent:
         return policy
 
     def state_dict(self) -> dict:
-        """Actor, critic, both optimizers, critic_name, cache_size."""
+        """Actor, critic, both optimizers, critic_name, cache_size, value_norm statistics (or None)."""
         return {"actor": self.actor.state_dict(), "critic": self.critic.state_dict(),
                 "actor_opt": self.actor_opt.state_dict(), "critic_opt": self.critic_opt.state_dict(),
-                "critic_name": self.critic_name, "cache_size": self.cache_size}
+                "critic_name": self.critic_name, "cache_size": self.cache_size,
+                "value_norm": None if self.value_norm is None else self.value_norm.state_dict()}
 
     def load_state_dict(self, state: dict) -> None:
-        """Raises ValueError if the checkpoint is for a different critic or cache size."""
+        """Raises ValueError if the checkpoint is for a different critic or cache size, or was saved
+        with value_norm on and loaded with it off (or the reverse)."""
         for k in ("critic_name", "cache_size"):
             if state[k] != getattr(self, k):
                 raise ValueError(f"checkpoint {k}={state[k]!r} but agent has {getattr(self, k)!r}")
+        vn = state.get("value_norm")          # absent in checkpoints from before value_norm existed
+        if (vn is None) != (self.value_norm is None):
+            raise ValueError(f"checkpoint value_norm={'on' if vn else 'off'} but agent has "
+                             f"value_norm={'on' if self.value_norm else 'off'}")
         self.actor.load_state_dict(state["actor"])
         self.critic.load_state_dict(state["critic"])
         self.actor_opt.load_state_dict(state["actor_opt"])
         self.critic_opt.load_state_dict(state["critic_opt"])
+        if vn is not None:
+            self.value_norm.load_state_dict(vn)

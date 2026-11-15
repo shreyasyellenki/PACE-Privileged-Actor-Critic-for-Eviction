@@ -41,9 +41,10 @@ def tiny_trace():
 
 @pytest.fixture
 def fake_obs():
-    """Random obs batch shaped like env output: {"actor": [B, C, ACTOR_DIM], "priv": [B, C, PRIV_DIM]}."""
+    """Random obs batch shaped and scaled like env output: {"actor": [B, C, ACTOR_DIM] in [0, 1.5],
+    "priv": [B, C, PRIV_DIM] in [0, 1]}."""
     g = torch.Generator().manual_seed(0)
-    return {"actor": torch.rand(B, C, ACTOR_DIM, generator=g) * 5,
+    return {"actor": torch.rand(B, C, ACTOR_DIM, generator=g) * 1.5,
             "priv": torch.rand(B, C, PRIV_DIM, generator=g)}
 
 

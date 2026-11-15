@@ -10,12 +10,17 @@ Shapes (B = batch, C = cache size):
     Actor(actor_obs)               -> logits [B, C]   (one score per slot; softmax = eviction probs)
     critic(actor_obs, priv_obs)    -> value  [B]
 
-Adding a critic (e.g. the privileged one):
-    class PrivilegedCritic(Critic):
-        uses_priv = True
+Critics (CRITICS registry):
+    "standard"   StandardCritic    past only           SlotEncoder(ACTOR_DIM)
+    "privileged" PrivilegedCritic  past + future       SlotEncoder(ACTOR_DIM + PRIV_DIM) on concat(actor, priv)
+Both have the same hidden size and head, so the only difference is the input.
+
+Adding another critic:
+    class MyCritic(Critic):
+        uses_priv = True                                # or False
         def __init__(self, hidden): ...                 # same hidden size as StandardCritic
-        def forward(self, actor_obs, priv_obs): ...     # concat(actor, priv) per slot
-    CRITICS["privileged"] = PrivilegedCritic
+        def forward(self, actor_obs, priv_obs): ...
+    CRITICS["mine"] = MyCritic
 Training code, buffer, and tests then pick it up with no other changes.
 """
 from typing import ClassVar, Sequence
@@ -24,7 +29,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sim.cache_env import ACTOR_DIM, PRIV_DIM  # noqa: F401  (PRIV_DIM: for privileged critics)
+from sim.cache_env import ACTOR_DIM, PRIV_DIM
 
 
 def mlp(sizes: Sequence[int], activation: type[nn.Module] = nn.ReLU, out_gain: float = 1.0) -> nn.Sequential:
@@ -89,7 +94,8 @@ class Critic(nn.Module):
 
     uses_priv: if True, the trainer passes priv_obs; if False it passes None.
     Constructor takes only `hidden`, so all critics are built the same way and stay the same size.
-    Values are in SCALED return units (see agent.ppo: return * (1 - gamma)).
+    Values are in SCALED return units (see agent.ppo: return * (1 - gamma)), or, with
+    ppo.value_norm, in NORMALIZED units z = (value - mean) / std (agent.ppo converts them back).
     """
 
     uses_priv: ClassVar[bool] = False
@@ -101,6 +107,17 @@ class Critic(nn.Module):
     def forward(self, actor_obs: torch.Tensor, priv_obs: torch.Tensor | None = None) -> torch.Tensor:
         """-> value [B]."""
         raise NotImplementedError
+
+    def output_layer(self) -> nn.Linear:
+        """The final Linear layer that produces the value. Value normalization (agent.ppo) rescales it
+        so the critic's outputs stay the same when the normalization statistics change. Default:
+        the last module of self.head; override if a critic is built differently."""
+        layer = getattr(self, "head", None)
+        layer = layer[-1] if isinstance(layer, nn.Sequential) else None
+        if not isinstance(layer, nn.Linear) or layer.out_features != 1:
+            raise TypeError(f"{type(self).__name__} must end in self.head[-1] = Linear(..., 1) "
+                            "or override output_layer()")
+        return layer
 
 
 class StandardCritic(Critic):
@@ -117,7 +134,30 @@ class StandardCritic(Critic):
         return self.head(self.encoder(actor_obs)[1]).squeeze(-1)
 
 
-CRITICS: dict[str, type[Critic]] = {"standard": StandardCritic}
+class PrivilegedCritic(Critic):
+    """V(s, future) from past AND future features: SlotEncoder(ACTOR_DIM + PRIV_DIM) on
+    concat(actor, priv) per slot -> pooled -> MLP -> scalar.
+
+    Identical to StandardCritic except for the encoder's input width, so the ONLY difference between
+    the two critics is what they see (PRIV_DIM * hidden extra weights in the first layer).
+    Only this critic sees priv; the actor is a separate network and never does.
+    """
+
+    uses_priv = True
+
+    def __init__(self, hidden: int = 64):
+        super().__init__(hidden)
+        self.encoder = SlotEncoder(ACTOR_DIM + PRIV_DIM, hidden)
+        self.head = mlp([2 * hidden, hidden, 1], out_gain=1.0)
+
+    def forward(self, actor_obs: torch.Tensor, priv_obs: torch.Tensor | None = None) -> torch.Tensor:
+        if priv_obs is None:
+            raise ValueError("PrivilegedCritic needs priv_obs [B, C, PRIV_DIM]; got None")
+        x = torch.cat([actor_obs, priv_obs], dim=-1)          # [B, C, ACTOR_DIM + PRIV_DIM]
+        return self.head(self.encoder(x)[1]).squeeze(-1)
+
+
+CRITICS: dict[str, type[Critic]] = {"standard": StandardCritic, "privileged": PrivilegedCritic}
 
 
 def make_critic(name: str, hidden: int = 64) -> Critic:
