@@ -12,14 +12,26 @@ Reward scale: raw returns are about -miss_rate / (1 - gamma) (~ -2000). Rewards 
 reward_scale = 1 - gamma before computing advantages, so returns and critic values sit around -0.5
 at every cache size, for every critic.
 
+Two critic jobs, chosen per run by the arm name (ARMS):
+    baseline:   subtracted from the return,  A_t = R_t - V_base(s_t)   (reduces gradient noise; H1)
+    bootstrap:  fills in the return after the rollout ends,  R_t = rewards + discount * V_boot(s_end)
+    "standard"   standard critic does both jobs
+    "privileged" privileged critic does both jobs
+    "mixed"      privileged critic = baseline, standard critic = bootstrap. The future guess inside
+                 R_t is then past-only, so any gain over "standard" comes from the baseline alone.
+    "reverse"    standard critic = baseline, privileged critic = bootstrap: the opposite split, so
+                 any gain over "standard" comes from the better bootstrap alone.
+With two critics ("mixed", "reverse") both are trained on the SAME target R_t (built with the bootstrap
+critic), so the baseline critic never feeds into what the actor learns from except by subtraction.
+
 Batch dicts (from RolloutBuffer.minibatches / sample) have these keys, flattened over [T, N]:
     "actor"     [B, C, ACTOR_DIM] float32
     "priv"      [B, C, PRIV_DIM]  float32   (only if the buffer stores priv)
     "action"    [B] int64
     "logp"      [B] float32   log-prob of the action under the rollout policy
-    "value"     [B] float32   critic value at collection time (scaled units)
-    "advantage" [B] float32
-    "return"    [B] float32   advantage + value (critic regression target)
+    "value"     [B] float32   baseline critic value at collection time (scaled units)
+    "advantage" [B] float32   return - value
+    "return"    [B] float32   R_t, built with the bootstrap critic (regression target for every critic)
 """
 from typing import Callable, Iterator
 
@@ -27,9 +39,27 @@ import numpy as np
 import torch
 
 from sim.cache_env import ACTOR_DIM, DEFAULT_GAMMA, PRIV_DIM, CacheEnv, VecCacheEnv
-from agent.networks import Actor, Critic, make_critic
+from agent.networks import CRITICS, Actor, Critic, make_critic
 
 BATCH_KEYS = ("actor", "priv", "action", "logp", "value", "advantage", "return")
+
+# Experiment arms: name -> (baseline critic, bootstrap critic), both names from agent.networks.CRITICS.
+ARMS: dict[str, tuple[str, str]] = {
+    "standard": ("standard", "standard"),
+    "privileged": ("privileged", "privileged"),
+    "mixed": ("privileged", "standard"),      # privileged baseline only: the variance effect (H1)
+    "reverse": ("standard", "privileged"),    # privileged bootstrap only: the better-guess effect
+}
+
+
+def arm_roles(name: str) -> tuple[str, str]:
+    """(baseline critic, bootstrap critic) for an arm. A registered critic name that is not an arm
+    does both jobs. Raises ValueError listing valid names."""
+    if name in ARMS:
+        return ARMS[name]
+    if name in CRITICS:
+        return name, name
+    raise ValueError(f"unknown arm {name!r}; choose from {sorted(set(ARMS) | set(CRITICS))}")
 
 
 class RolloutBuffer:
@@ -41,7 +71,10 @@ class RolloutBuffer:
         trunc [T, N] bool
     compute_advantages fills advantage / ret [T, N].
 
-    next_value[t, i] = critic value of the obs that follows step t in env i:
+    value[t]      = BASELINE critic value of the obs at step t (subtracted in the advantage).
+    boot_value[t] = BOOTSTRAP critic value of the obs at step t. add() sets it equal to value; the
+                    agent overwrites it when the arm uses a separate bootstrap critic ("mixed", "reverse").
+    next_value[t, i] = bootstrap critic value of the obs that follows step t in env i:
         V(info["final_obs"]) if env i truncated at step t, else V(obs at t+1).
     """
 
@@ -55,8 +88,8 @@ class RolloutBuffer:
         self.actor = torch.zeros(T, N, C, ACTOR_DIM, **f32)
         self.priv = torch.zeros(T, N, C, PRIV_DIM, **f32) if store_priv else None
         self.action = torch.zeros(T, N, dtype=torch.int64, device=dev)
-        self.logp, self.value, self.reward, self.discount, self.next_value, self.advantage, self.ret = (
-            torch.zeros(T, N, **f32) for _ in range(7))
+        (self.logp, self.value, self.boot_value, self.reward, self.discount, self.next_value,
+         self.advantage, self.ret) = (torch.zeros(T, N, **f32) for _ in range(8))
         self.trunc = torch.zeros(T, N, dtype=torch.bool, device=dev)
 
     def add(self, t: int, actor: torch.Tensor, priv: torch.Tensor | None, action: torch.Tensor,
@@ -70,6 +103,7 @@ class RolloutBuffer:
         self.action[t] = torch.as_tensor(action)
         self.logp[t] = torch.as_tensor(logp)
         self.value[t] = torch.as_tensor(value)
+        self.boot_value[t] = self.value[t]
         self.reward[t] = torch.as_tensor(reward)
         self.discount[t] = torch.as_tensor(discount)
         self.trunc[t] = torch.as_tensor(trunc)
@@ -103,24 +137,30 @@ class RolloutBuffer:
 
 
 def compute_advantages(buf: RolloutBuffer, lam: float, reward_scale: float = 1.0) -> None:
-    """Fill buf.advantage and buf.ret, per env, backwards in time:
+    """Fill buf.ret (with the BOOTSTRAP critic) and buf.advantage (minus the BASELINE critic), per env,
+    backwards in time:
 
         r_t     = reward_scale * reward_t
-        delta_t = r_t + discount_t * next_value_t - value_t
+        delta_t = r_t + discount_t * next_value_t - boot_value_t
         gae_t   = delta_t + discount_t * lam * (1 - trunc_t) * gae_{t+1}     (gae_T = 0)
-        ret_t   = gae_t + value_t
+        ret_t   = gae_t + boot_value_t           (only the bootstrap critic appears in the return)
+        adv_t   = ret_t - value_t                (only the baseline critic appears here)
 
-    With lam = 1, gae_t = G_t - V(s_t) (Monte Carlo return, bootstrapped only at truncation or the
-    end of the rollout), so the critic acts purely as a baseline.
+    When one critic does both jobs (boot_value == value), adv_t = gae_t as in plain GAE.
+    With lam = 1, ret_t is the Monte Carlo return, bootstrapped at truncation and at the end of the
+    rollout (the bootstrap still carries most of the target; see bootstrap_weight in scripts/train.py).
     """
     r = reward_scale * buf.reward
-    delta = r + buf.discount * buf.next_value - buf.value
+    delta = r + buf.discount * buf.next_value - buf.boot_value
     carry = buf.discount * lam * (~buf.trunc).float()
     gae = torch.zeros(buf.n_envs, dtype=torch.float32, device=buf.device)
     for t in reversed(range(buf.n_steps)):
         gae = delta[t] + carry[t] * gae
         buf.advantage[t] = gae
-    buf.ret.copy_(buf.advantage + buf.value)
+    buf.ret.copy_(buf.advantage + buf.boot_value)
+    # adv = ret - value, written as gae + (boot_value - value) so that with one critic the correction is
+    # exactly 0 and the numbers are bit-identical to plain GAE
+    buf.advantage.add_(buf.boot_value - buf.value)
 
 
 class ValueNormalizer:
@@ -185,10 +225,15 @@ def preserve_outputs(layer: torch.nn.Linear, old: tuple[float, float], new: tupl
 
 
 class PPOAgent:
-    """Actor + one critic (picked by name from agent.networks.CRITICS) + their optimizers.
+    """Actor + the critic(s) of one arm (see ARMS) + their optimizers.
 
-    cfg is the dict from agent.config.load_config(). The actor and critic are separate networks with
-    separate Adam optimizers (no shared trunk, so priv can never reach the actor).
+    critic_name is an arm name ("standard", "privileged", "mixed", "reverse"; any registered critic name also
+    works and does both jobs). cfg is the dict from agent.config.load_config().
+        self.critic       baseline critic (subtracted in the advantage)
+        self.boot_critic  bootstrap critic (inside the return). The SAME object as self.critic unless
+                          the arm is "mixed" or "reverse"; then a second network with its own optimizer.
+    The actor and critics are separate networks with separate Adam optimizers (no shared trunk, so
+    priv can never reach the actor).
     """
 
     def __init__(self, cache_size: int, critic_name: str, cfg: dict, device: str | torch.device = "cpu",
@@ -200,48 +245,79 @@ class PPOAgent:
         self.gamma = gamma
         self.reward_scale = 1 - gamma
         hidden, p = cfg["model"]["hidden"], cfg["ppo"]
+        base_name, boot_name = arm_roles(critic_name)
         self.actor: Actor = Actor(hidden).to(self.device)
-        self.critic: Critic = make_critic(critic_name, hidden).to(self.device)
+        self.critic: Critic = make_critic(base_name, hidden).to(self.device)
         self.actor_opt = torch.optim.Adam(self.actor.parameters(), lr=p["actor_lr"], eps=1e-5)
         self.critic_opt = torch.optim.Adam(self.critic.parameters(), lr=p["critic_lr"], eps=1e-5)
-        # value normalization (fix for near-constant returns); off for configs/checkpoints without the key
+        if boot_name == base_name:
+            self.boot_critic, self.boot_critic_opt = self.critic, self.critic_opt
+        else:
+            self.boot_critic = make_critic(boot_name, hidden).to(self.device)
+            self.boot_critic_opt = torch.optim.Adam(self.boot_critic.parameters(), lr=p["critic_lr"], eps=1e-5)
+        self.uses_priv = self.critic.uses_priv or self.boot_critic.uses_priv
+        # value normalization (fix for near-constant returns); off for configs/checkpoints without the key.
+        # Shared by both critics in two-critic arms: they regress the same target.
         self.value_norm: ValueNormalizer | None = (
             ValueNormalizer(p.get("value_norm_rate", 0.1), device=self.device) if p.get("value_norm", False) else None)
         n_envs = cfg["n_envs"]
         self.buffer: RolloutBuffer = RolloutBuffer(p["rollout_decisions"] // n_envs, n_envs, cache_size,
-                                                   self.critic.uses_priv, self.device)
+                                                   self.uses_priv, self.device)
+
+    @property
+    def separate_boot(self) -> bool:
+        """True if a second network does the bootstrap job (arms "mixed" and "reverse")."""
+        return self.boot_critic is not self.critic
+
+    def _critic_slots(self) -> list[tuple[str, Critic, torch.optim.Optimizer]]:
+        """[(stats suffix, critic, optimizer)] for every distinct critic to train."""
+        slots = [("", self.critic, self.critic_opt)]
+        if self.separate_boot:
+            slots.append(("_boot", self.boot_critic, self.boot_critic_opt))
+        return slots
 
     # ------------------------------------------------------------------ acting
 
     def obs_to_tensors(self, obs: dict[str, np.ndarray]) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Env obs dict ([N, C, F] numpy) -> (actor, priv or None) tensors on device.
-        priv is None unless the critic uses it."""
+        priv is None unless some critic of this arm uses it."""
         actor = torch.as_tensor(obs["actor"], device=self.device)
-        priv = torch.as_tensor(obs["priv"], device=self.device) if self.critic.uses_priv else None
+        priv = torch.as_tensor(obs["priv"], device=self.device) if self.uses_priv else None
         return actor, priv
 
     def critic_inputs(self, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """(actor_obs, priv_obs or None) for the critic. The ONLY place that decides whether the
-        critic sees priv."""
-        return batch["actor"], (batch["priv"] if self.critic.uses_priv else None)
+        """(actor_obs, priv_obs or None) for the baseline critic."""
+        return self._inputs(self.critic, batch["actor"], batch.get("priv"))
 
-    def _critic_value(self, actor: torch.Tensor, priv: torch.Tensor | None) -> torch.Tensor:
-        """Critic value in real (scaled return) units: the raw output, or mean + std * z with value_norm."""
-        out = self.critic(actor, priv)
+    @staticmethod
+    def _inputs(critic: Critic, actor: torch.Tensor, priv: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """The ONLY place that decides whether a critic sees priv."""
+        return actor, (priv if critic.uses_priv else None)
+
+    def _critic_value(self, actor: torch.Tensor, priv: torch.Tensor | None, critic: Critic | None = None) -> torch.Tensor:
+        """A critic's value (default: baseline) in real (scaled return) units: the raw output, or
+        mean + std * z with value_norm."""
+        critic = self.critic if critic is None else critic
+        out = critic(*self._inputs(critic, actor, priv))
         return out if self.value_norm is None else self.value_norm.denormalize(out)
 
     @torch.no_grad()
     def act(self, obs: dict[str, np.ndarray]) -> dict[str, torch.Tensor]:
-        """Sample one action per env. Returns {"action" [N] int64, "logp" [N], "value" [N]}."""
+        """Sample one action per env. Returns {"action" [N] int64, "logp" [N], "value" [N] (baseline),
+        "boot_value" [N] (bootstrap critic; equal to value unless the arm has two critics)}."""
         actor, priv = self.obs_to_tensors(obs)
         dist = self.actor.dist(actor)
         action = dist.sample()
-        return {"action": action, "logp": dist.log_prob(action), "value": self._critic_value(actor, priv)}
+        value = self._critic_value(actor, priv)
+        boot = self._critic_value(actor, priv, self.boot_critic) if self.separate_boot else value
+        return {"action": action, "logp": dist.log_prob(action), "value": value, "boot_value": boot}
 
     @torch.no_grad()
     def value(self, obs: dict[str, np.ndarray]) -> torch.Tensor:
-        """Critic value [N] (scaled units, also with value_norm) of a batch of env observations."""
-        return self._critic_value(*self.obs_to_tensors(obs))
+        """BOOTSTRAP critic value [N] (scaled units, also with value_norm) of a batch of env
+        observations: what fills in the return after a rollout or truncation. Same as the baseline
+        critic's value unless the arm has two critics."""
+        return self._critic_value(*self.obs_to_tensors(obs), critic=self.boot_critic)
 
     def collect_rollout(self, venv: VecCacheEnv, obs: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], list[dict]]:
         """Run T = buffer.n_steps steps in all envs, filling self.buffer.
@@ -260,10 +336,11 @@ class PPOAgent:
             actor, priv = self.obs_to_tensors(obs)
             buf.add(t, actor, priv, out["action"], out["logp"], out["value"], torch.as_tensor(reward),
                     torch.as_tensor(discount), torch.as_tensor(trunc), final_value)
+            buf.boot_value[t] = out["boot_value"]
             obs = next_obs
-        # next_value[t] = V(obs at t+1) unless env truncated at t (then it already holds V(final_obs))
+        # next_value[t] = V_boot(obs at t+1) unless env truncated at t (then it already holds V_boot(final_obs))
         nv, tr = buf.next_value, buf.trunc
-        nv[:-1] = torch.where(tr[:-1], nv[:-1], buf.value[1:])
+        nv[:-1] = torch.where(tr[:-1], nv[:-1], buf.boot_value[1:])
         nv[-1] = torch.where(tr[-1], nv[-1], self.value(obs))
         return obs, episodes
 
@@ -271,22 +348,27 @@ class PPOAgent:
 
     def update(self) -> dict[str, float]:
         """compute_advantages, then `epochs` passes of shuffled minibatches:
-            actor:  clipped surrogate + entropy_coef * entropy / log(C)   (advantages normalized per minibatch)
-            critic: MSE(value, return)   (with value_norm: MSE(z, (return - mean) / std), after the
-                    statistics are updated with this rollout's returns and the critic's last layer
-                    is rescaled so its real-unit outputs are unchanged)
-        Returns averaged {"policy_loss", "value_loss", "entropy", "kl", "clipfrac"}; entropy is
-        normalized by log(C) (1 = uniform over slots); value_loss is always in real (scaled) units.
-        After it returns, buffer.value / buffer.ret hold this rollout's values and returns (for
-        explained variance)."""
+            actor:   clipped surrogate + entropy_coef * entropy / log(C)   (advantages normalized per minibatch)
+            critics: each distinct critic: MSE(value, return), all on the same return target
+                     (with value_norm: MSE(z, (return - mean) / std), after the statistics are updated
+                     with this rollout's returns and every critic's last layer is rescaled so its
+                     real-unit outputs are unchanged)
+        Returns averaged {"policy_loss", "value_loss", "entropy", "kl", "clipfrac"}, plus
+        "value_loss_boot" for two-critic arms; entropy is normalized by log(C) (1 = uniform over slots);
+        value losses are always in real (scaled) units.
+        After it returns, buffer.value / buffer.boot_value / buffer.ret hold this rollout's baseline
+        values, bootstrap values and returns (for explained variance)."""
         p = self.cfg["ppo"]
         compute_advantages(self.buffer, p["lam"], self.reward_scale)
         vn = self.value_norm
+        slots = self._critic_slots()
         if vn is not None:
             old = vn.update(self.buffer.ret)
-            preserve_outputs(self.critic.output_layer(), old, (vn.mean.item(), vn.std.item()))
+            for _, critic, _ in slots:
+                preserve_outputs(critic.output_layer(), old, (vn.mean.item(), vn.std.item()))
         log_c = float(np.log(self.cache_size))
-        stats: dict[str, list[float]] = {k: [] for k in ("policy_loss", "value_loss", "entropy", "kl", "clipfrac")}
+        keys = ["policy_loss", "entropy", "kl", "clipfrac"] + ["value_loss" + s for s, _, _ in slots]
+        stats: dict[str, list[float]] = {k: [] for k in keys}
         for _ in range(p["epochs"]):
             for mb in self.buffer.minibatches(p["minibatch"]):
                 dist = self.actor.dist(mb["actor"])
@@ -299,14 +381,16 @@ class PPOAgent:
                 entropy = dist.entropy().mean() / log_c
                 self._step(self.actor_opt, self.actor, policy_loss - p["entropy_coef"] * entropy)
 
-                pred = self.critic(*self.critic_inputs(mb))
                 target = mb["return"] if vn is None else vn.normalize(mb["return"])
-                value_loss = (pred - target).pow(2).mean()
-                self._step(self.critic_opt, self.critic, value_loss)
+                for suffix, critic, opt in slots:
+                    pred = critic(*self._inputs(critic, mb["actor"], mb.get("priv")))
+                    value_loss = (pred - target).pow(2).mean()
+                    self._step(opt, critic, value_loss)
+                    stats["value_loss" + suffix].append(
+                        value_loss.item() * (1.0 if vn is None else vn.std.item() ** 2))
 
                 with torch.no_grad():
                     stats["policy_loss"].append(policy_loss.item())
-                    stats["value_loss"].append(value_loss.item() * (1.0 if vn is None else vn.std.item() ** 2))
                     stats["entropy"].append(entropy.item())
                     stats["kl"].append(((ratio - 1) - log_ratio).mean().item())
                     stats["clipfrac"].append(((ratio - 1).abs() > p["clip"]).float().mean().item())
@@ -342,11 +426,16 @@ class PPOAgent:
         return policy
 
     def state_dict(self) -> dict:
-        """Actor, critic, both optimizers, critic_name, cache_size, value_norm statistics (or None)."""
-        return {"actor": self.actor.state_dict(), "critic": self.critic.state_dict(),
-                "actor_opt": self.actor_opt.state_dict(), "critic_opt": self.critic_opt.state_dict(),
-                "critic_name": self.critic_name, "cache_size": self.cache_size,
-                "value_norm": None if self.value_norm is None else self.value_norm.state_dict()}
+        """Actor, critic, both optimizers, critic_name (the arm), cache_size, value_norm statistics
+        (or None); for two-critic arms also boot_critic and boot_critic_opt."""
+        state = {"actor": self.actor.state_dict(), "critic": self.critic.state_dict(),
+                 "actor_opt": self.actor_opt.state_dict(), "critic_opt": self.critic_opt.state_dict(),
+                 "critic_name": self.critic_name, "cache_size": self.cache_size,
+                 "value_norm": None if self.value_norm is None else self.value_norm.state_dict()}
+        if self.separate_boot:
+            state["boot_critic"] = self.boot_critic.state_dict()
+            state["boot_critic_opt"] = self.boot_critic_opt.state_dict()
+        return state
 
     def load_state_dict(self, state: dict) -> None:
         """Raises ValueError if the checkpoint is for a different critic or cache size, or was saved
@@ -362,5 +451,8 @@ class PPOAgent:
         self.critic.load_state_dict(state["critic"])
         self.actor_opt.load_state_dict(state["actor_opt"])
         self.critic_opt.load_state_dict(state["critic_opt"])
+        if self.separate_boot:
+            self.boot_critic.load_state_dict(state["boot_critic"])
+            self.boot_critic_opt.load_state_dict(state["boot_critic_opt"])
         if vn is not None:
             self.value_norm.load_state_dict(vn)

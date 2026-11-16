@@ -17,7 +17,7 @@ ppo:
   epochs: 4
   minibatch: 2048
   clip: 0.2
-  lam: 1.0                  # 1 = critic is a pure baseline (unbiased gradient)
+  lam: 1.0                  # 1 = no bootstrap INSIDE a rollout; the rollout end is still bootstrapped (see bootstrap_weight, arm "mixed")
   actor_lr: 3.0e-4
   critic_lr: 3.0e-4
   value_norm: true          # critic predicts (return - mean) / std; values PPO uses stay in real units

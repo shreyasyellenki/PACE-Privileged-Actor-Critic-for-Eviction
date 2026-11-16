@@ -21,6 +21,9 @@ summary, per run ({critic}_c{C}_s{seed}.csv):
     grad_var_median median grad_var over the run
 and per cache size: speedup = mean decisions_to_target (standard) / (privileged). A run that never
 reaches the target counts as its full budget (censored), so the speedup is then only a bound.
+If "mixed" runs exist (privileged baseline + standard bootstrap), also standard / mixed: the speedup
+from the baseline alone (variance reduction, H1); with "reverse" runs (standard baseline + privileged
+bootstrap), also standard / reverse: the speedup from the better bootstrap alone.
 """
 import argparse
 import csv
@@ -193,19 +196,23 @@ def find_runs(runs_dir: str) -> list[tuple[str, int, int, str]]:
     return sorted(out)
 
 
-def speedup(rows: list[dict]) -> dict:
-    """standard / privileged mean decisions_to_target for one cache size. Unreached runs count as
-    their full budget; `censored` says how many, in which case the speedup is only a bound."""
-    by = {c: [r for r in rows if r["critic"] == c] for c in ("standard", "privileged")}
-    if not by["standard"] or not by["privileged"]:
+ARM_ORDER = ("standard", "privileged", "mixed", "reverse")
+
+
+def speedup(rows: list[dict], other: str = "privileged") -> dict:
+    """standard / `other` mean decisions_to_target for one cache size. Unreached runs count as
+    their full budget; `censored` says how many, in which case the speedup is only a bound.
+    Keys: speedup, censored_standard, censored_{other}, n_standard, n_{other}."""
+    by = {c: [r for r in rows if r["critic"] == c] for c in ("standard", other)}
+    if not by["standard"] or not by[other]:
         return {}
     steps = {c: [r["decisions_to_target"] if r["decisions_to_target"] is not None else r["decisions"]
                  for r in rs] for c, rs in by.items()}
     censored = {c: sum(r["decisions_to_target"] is None for r in rs) for c, rs in by.items()}
-    all_censored = censored["standard"] == len(by["standard"]) and censored["privileged"] == len(by["privileged"])
-    return {"speedup": float("nan") if all_censored else np.mean(steps["standard"]) / np.mean(steps["privileged"]),
-            "censored_standard": censored["standard"], "censored_privileged": censored["privileged"],
-            "n_standard": len(by["standard"]), "n_privileged": len(by["privileged"])}
+    all_censored = censored["standard"] == len(by["standard"]) and censored[other] == len(by[other])
+    return {"speedup": float("nan") if all_censored else np.mean(steps["standard"]) / np.mean(steps[other]),
+            "censored_standard": censored["standard"], f"censored_{other}": censored[other],
+            "n_standard": len(by["standard"]), f"n_{other}": len(by[other])}
 
 
 def summarize(runs_dir: str, cfg: dict, baselines_path: str, smooth: int = 3, rule: str = "stay") -> list[dict]:
@@ -246,19 +253,21 @@ def _print_summary(rows: list[dict], base: dict[int, dict[str, float]], smooth: 
             print(f"  {r['critic'] + ' s' + str(r['seed']):16s} {r['final_eval']:6.3f} {r['last3']:6.3f} "
                   f"{r['gap_closed']:6.2f} {r['auc']:6.3f} {_fmt(r['decisions_to_target'], '10,.0f'):>10s} "
                   f"{r['expl_var_last50']:8.2f} {_fmt(r['grad_var_median'], '9.2e'):>9s}")
-        for critic in ("standard", "privileged"):
+        for critic in ARM_ORDER:
             cr = [r for r in rs if r["critic"] == critic]
             if cr:
                 m = lambda k: np.mean([r[k] for r in cr])
                 print(f"  {critic + ' mean':16s} {m('final_eval'):6.3f} {m('last3'):6.3f} {m('gap_closed'):6.2f} "
                       f"{m('auc'):6.3f} {'reached ' + str(sum(r['decisions_to_target'] is not None for r in cr)) + '/' + str(len(cr)):>10s} "
                       f"{m('expl_var_last50'):8.2f}")
-        s = speedup(rs)
-        if s:
-            note = "" if not (s["censored_standard"] or s["censored_privileged"]) else (
-                f"  (bound: {s['censored_standard']}/{s['n_standard']} standard and "
-                f"{s['censored_privileged']}/{s['n_privileged']} privileged runs never reached the target)")
-            print(f"  speedup (standard / privileged decisions to target): {_fmt(s['speedup'], '.2f')}{note}")
+        for other, what in (("privileged", "total"), ("mixed", "baseline only"), ("reverse", "bootstrap only")):
+            s = speedup(rs, other)
+            if s:
+                note = "" if not (s["censored_standard"] or s[f"censored_{other}"]) else (
+                    f"  (bound: {s['censored_standard']}/{s['n_standard']} standard and "
+                    f"{s[f'censored_{other}']}/{s[f'n_{other}']} {other} runs never reached the target)")
+                print(f"  speedup (standard / {other} decisions to target, {what}): "
+                      f"{_fmt(s['speedup'], '.2f')}{note}")
 
 
 # ------------------------------------------------------------------ CLI

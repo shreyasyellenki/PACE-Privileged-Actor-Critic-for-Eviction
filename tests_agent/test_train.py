@@ -6,15 +6,14 @@ import os
 import pytest
 import torch
 
-from agent.networks import CRITICS
-from agent.ppo import PPOAgent, RolloutBuffer
+from agent.ppo import ARMS, PPOAgent, RolloutBuffer
 from scripts import train as train_mod
 from scripts.train import COLUMNS, bootstrap_weight, build_parser, main, train
 
 C = 8
 HEADER = ["update", "decisions", "requests", "wall_time", "policy_loss", "value_loss", "entropy", "kl",
           "clipfrac", "explained_var", "bootstrap_weight", "rollout_miss_ratio", "train_miss_ratio",
-          "eval_miss_ratio", "grad_var"]
+          "eval_miss_ratio", "grad_var", "value_loss_boot", "explained_var_boot"]
 
 
 def read_csv(path):
@@ -64,7 +63,7 @@ def test_cli_rejects_unknown_critic():
     with pytest.raises(SystemExit):
         main(["--critic", "nope", "--cache-size", str(C)])
     critic_action = next(a for a in build_parser()._actions if a.dest == "critic")
-    assert list(critic_action.choices) == sorted(CRITICS)
+    assert list(critic_action.choices) == sorted(ARMS)
 
 
 def test_missing_trace_is_generated(small_cfg, tmp_path, monkeypatch):

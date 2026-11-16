@@ -208,6 +208,7 @@ Rules for `ppo.py`:
 - Episodes are **truncated**: bootstrap with `discount * V(final_obs)`.
 - Main runs use lambda = 1 (no bootstrapping inside a rollout), but targets still bootstrap from V at the
   rollout end, so the critic is also a bootstrap target, not only a baseline; see [`agent/DESIGN.md`](agent/DESIGN.md).
+- The two jobs can be given to different critics with the `mixed` and `reverse` arms (section 7).
 
 ---
 
@@ -249,7 +250,7 @@ python -m scripts.evaluate summary --runs-dir runs       # runs/summary.csv + pe
 | Summary value | Definition |
 |---|---|
 | steps to target | decisions until the run **reaches the target and stays there**: the first eval after which the mean of the last 3 evals is <= target at every later eval (`--rule first` counts the first time instead; `--smooth` sets the 3) |
-| speedup | mean steps to target, standard / privileged, per C; a run that never reaches the target counts as its full budget, so the speedup is then only a bound |
+| speedup | mean steps to target, standard / privileged, per C; a run that never reaches the target counts as its full budget, so the speedup is then only a bound. With `mixed` / `reverse` runs, also standard / mixed (baseline only) and standard / reverse (bootstrap only) |
 | gap closed | `(LRU - m) / (LRU - Belady)`, with `m` the mean of the last 3 evals: 0 = LRU, 1 = Belady |
 | AUC | mean eval miss ratio over all evals (area under the learning curve; lower = learned faster) |
 
@@ -277,6 +278,29 @@ flowchart LR
 ```
 
 Figures: learning curves per cache size, gradient variance over training, speedup vs cache size.
+
+### Extra arms: `mixed` and `reverse` (separate the two ways the privileged critic can help)
+
+PPO fills in most of each return target with the critic's guess of the future (the bootstrap,
+`bootstrap_weight` ≈ 0.9). So the privileged critic can help in two ways: as a better **baseline**
+(less gradient noise, our hypothesis H1) and as a better **bootstrap** (a better guess inside the target).
+The extra arms give each job to a different critic, completing a 2×2:
+
+| | Standard bootstrap | Privileged bootstrap |
+|---|---|---|
+| **Standard baseline** | `standard` | `reverse` |
+| **Privileged baseline** | `mixed` | `privileged` |
+
+| Comparison | Shows |
+|---|---|
+| standard vs mixed | the gain from the baseline alone (H1) |
+| standard vs reverse | the gain from the bootstrap alone |
+| standard vs privileged | the total gain (main result) |
+| (mixed gain) + (reverse gain) vs (privileged gain) | whether the two effects simply add up, or interact |
+
+`mixed` matters most because it tests H1 directly. Run with `bash scripts/sweep.sh --critics "mixed reverse"`
+(18 runs), or add `--cache-sizes "64"` (6 runs) if compute is tight.
+Details: [`agent/DESIGN.md`](agent/DESIGN.md#arms-separating-the-two-channels).
 
 ---
 

@@ -5,9 +5,10 @@
 #   bash scripts/sweep.sh                                   # all 18 runs into runs/
 #   bash scripts/sweep.sh --cache-sizes "1024" --out-dir /content/drive/MyDrive/pace/runs
 #   bash scripts/sweep.sh --cache-sizes "64" --seeds "0" --total-decisions 16384 --out-dir runs_timing
+#   bash scripts/sweep.sh --critics "mixed reverse"         # extra arms: privileged baseline only / bootstrap only
 #
 # Options:
-#   --cache-sizes "64 256 1024"      --seeds "0 1 2"      --critics "standard privileged"
+#   --cache-sizes "64 256 1024"      --seeds "0 1 2"      --critics "standard privileged" (or "mixed reverse")
 #   --out-dir runs                   --device auto        --config config.yaml
 #   --total-decisions N              override the budget (e.g. a short timing run; use a separate --out-dir)
 #
@@ -35,7 +36,7 @@ while [ $# -gt 0 ]; do
     --device)          DEVICE="$2"; shift 2 ;;
     --config)          CONFIG="$2"; shift 2 ;;
     --total-decisions) TOTAL="$2"; shift 2 ;;
-    -h|--help)         sed -n '2,19p' "$0"; exit 0 ;;
+    -h|--help)         sed -n '2,20p' "$0"; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
 done

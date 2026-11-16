@@ -169,7 +169,51 @@ ret_t   = gae_t + value_t
 
 So the privileged critic can help through both channels: lower baseline variance and better bootstrap
 targets. The rollout shape (`n_envs` x steps per env, same 8192 decisions per update) sets the bootstrap
-share; it is an open team decision. Report `bootstrap_weight` with the results.
+share. Report `bootstrap_weight` with the results.
+
+### Arms: separating the two channels
+
+Each run picks an **arm** (`--critic`, `agent.ppo.ARMS`) that says which critic does which job:
+
+| Arm | Baseline (subtracted) | Bootstrap (inside the return) | Critics trained |
+|---|---|---|---|
+| `standard` | standard | standard | 1 |
+| `privileged` | privileged | privileged | 1 |
+| `mixed` | privileged | standard | 2 |
+| `reverse` | standard | privileged | 2 |
+
+```
+R_t = GAE built with V_boot  + V_boot(s_t)     # only the bootstrap critic is in the return
+A_t = R_t - V_base(s_t)                        # only the baseline critic is subtracted
+```
+
+In `mixed`, the future guess inside `R_t` is past-only, so a gain over `standard` comes from the
+baseline alone (H1). `reverse` is the opposite split: the baseline is past-only, so a gain over
+`standard` comes from the better bootstrap alone. Together the four arms form a 2×2:
+
+- standard vs mixed: variance reduction only (H1)
+- standard vs reverse: better bootstrap only
+- standard vs privileged: total
+- (mixed gain) + (reverse gain) vs (privileged gain): do the two effects add up, or interact?
+
+Rules that keep the separation clean:
+
+- In two-critic arms (`mixed`, `reverse`) both critics regress the **same** target `R_t`, built with
+  the bootstrap critic. The baseline critic only ever enters through the subtraction.
+- One shared `ValueNormalizer`; `preserve_outputs` rescales both critics' last layers.
+- `agent.critic` is the baseline critic, `agent.boot_critic` the bootstrap critic (the same object for
+  `standard` and `privileged`). `agent.value(obs)` is the bootstrap value (used for `next_value` and
+  `final_obs`). The buffer stores both: `value` (baseline) and `boot_value` (bootstrap).
+- Same actor, hyperparameters, rollout shape and critic architecture in every arm. Two-critic arms cost
+  one extra critic forward/backward pass per minibatch.
+- CSV: `value_loss` / `explained_var` are the baseline critic's; `value_loss_boot` /
+  `explained_var_boot` are the bootstrap critic's (filled only for `mixed` and `reverse`). There both
+  explained variances are on the same targets, so they directly show how much better the privileged critic predicts.
+- `scripts.evaluate summary` prints speedup standard / privileged (total), standard / mixed
+  (baseline only) and standard / reverse (bootstrap only) per cache size.
+
+Run with `bash scripts/sweep.sh --critics "mixed reverse"` (all sizes) or add `--cache-sizes "64"` if
+compute is tight. `mixed` is the priority: it tests H1 directly.
 
 **Worked example** (1 env, 3 steps, illustrative numbers in scaled units). Step 1 truncates,
 so its `next_value` is V(final_obs) and nothing after it affects steps 0 and 1.
@@ -336,6 +380,11 @@ Run with `python -m pytest tests_agent -q`. Main checks:
 - [x] (slow) at C = 8 with `gamma = 1 - 1/64`, rollout miss ratio falls and the greedy policy beats LRU
 - [x] `train.py`: CSV has exactly `COLUMNS`, checkpoint loads; same seed, same rows; unknown `--critic` rejected
 - [x] `train.py`: missing trace is generated; `bootstrap_weight` on a hand-built buffer; local metric fallbacks
+- [x] arms (`test_arms.py`): roles per arm; the return ignores the baseline critic and `advantage = return - value`
+  (any lam); one critic gives plain GAE; for `mixed` and `reverse`: rollout values come from the right critic and
+  `next_value` from the bootstrap critic; scrambling the baseline critic leaves returns unchanged; `update` trains
+  both critics; shared value normalization preserves both; checkpoints round-trip; `train.py` fills the `_boot`
+  columns only for two-critic arms
 - [x] `metrics.py`: explained variance is 1 / 0 / < 0 / nan at its reference points and ignores shape and a constant
   offset; gradient variance is finite, changes no weights, grows exactly 4x when advantages double, and is 0 for zero
   advantages; `train.py` imports these, not its fallbacks
