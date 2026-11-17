@@ -219,6 +219,7 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 data/
-runs/
+runs/*
+!runs/*.csv
 *.npz
 __pycache__/
