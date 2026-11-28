@@ -7,6 +7,13 @@ checkpoints and the CSV's eval_miss_ratio column are directly comparable.
     python -m scripts.evaluate baselines [--cache-sizes 64 256 1024]      -> {out}/baselines.csv
     python -m scripts.evaluate checkpoint runs/privileged_c64_s0.pt       -> greedy miss ratio
     python -m scripts.evaluate summary [--runs-dir runs] [--smooth 3] [--rule stay|first]  -> {runs}/summary.csv
+    python -m scripts.evaluate shift [--critics privileged standard] [--workloads ...] [--workers N]
+                                                                           -> {runs}/shift.csv
+
+shift (train/test shift): every trained actor (trained on "base" at its own C) is run greedily on
+    - "base" at every test C (cache-size shift; test C = train C reproduces the normal eval), and
+    - every other sim.traces.WORKLOADS entry at test C = train C (access-pattern shift; --all-pairs: every C).
+Each row also has LRU / ARC / Belady on the same test trace and gap_closed = (LRU - miss) / (LRU - Belady).
 
 summary, per run ({critic}_c{C}_s{seed}.csv):
     final_eval      eval_miss_ratio at the last update
@@ -37,7 +44,7 @@ from agent.config import load_config
 from agent.ppo import PPOAgent
 from scripts.train import get_trace
 from sim.policies import POLICIES, Policy, evaluate, target_miss_ratio
-from sim.traces import Trace
+from sim.traces import WORKLOADS, Trace
 
 RUN_RE = re.compile(r"^(?P<critic>\w+?)_c(?P<C>\d+)_s(?P<seed>\d+)\.csv$")
 BASELINE_COLUMNS = ("cache_size", "policy", "miss_ratio", "n_episodes", "episode_len")
@@ -121,6 +128,175 @@ def evaluate_checkpoint(path: str, trace: Trace | None = None, n_episodes: int |
     if n_episodes is not None:
         kw["n_episodes"] = n_episodes
     return evaluate(get_trace(cfg, C) if trace is None else trace, C, agent.as_policy(), **kw)
+
+
+# ------------------------------------------------------------------ train/test shift
+
+CKPT_RE = re.compile(r"^(?P<critic>\w+?)_c(?P<C>\d+)_s(?P<seed>\d+)\.pt$")
+SHIFT_REFS = ("lru", "arc", "belady")
+SHIFT_COLUMNS = ("critic", "train_C", "seed", "workload", "test_C", "shifted", "miss_ratio", *SHIFT_REFS,
+                 "gap_closed")
+SHIFT_BASELINE_COLUMNS = ("workload", "cache_size", *SHIFT_REFS, "n_episodes", "episode_len")
+
+
+def load_actor(path: str, test_C: int, device: str = "cpu") -> tuple[PPOAgent, dict]:
+    """A checkpoint's actor inside a fresh PPOAgent for cache size test_C. Works for any C: the actor
+    applies one MLP to every slot, so its weights don't depend on C. Only the actor is loaded (the
+    critics are not needed to act, and load_state_dict refuses a different cache size)."""
+    ckpt = torch.load(path, map_location=device, weights_only=False)
+    state = ckpt["agent"]
+    agent = PPOAgent(test_C, state["critic_name"], ckpt["cfg"], device)
+    agent.actor.load_state_dict(state["actor"])
+    return agent, ckpt
+
+
+def find_checkpoints(runs_dir: str) -> list[tuple[str, int, int, str]]:
+    """[(critic, train C, seed, .pt path)] for every train.py checkpoint in runs_dir, sorted."""
+    out = []
+    for name in os.listdir(runs_dir):
+        m = CKPT_RE.match(name)
+        if m:
+            out.append((m["critic"], int(m["C"]), int(m["seed"]), os.path.join(runs_dir, name)))
+    return sorted(out)
+
+
+def shift_jobs(ckpts: list[tuple[str, int, int, str]], workloads: list[str], test_sizes: list[int],
+               all_pairs: bool = False) -> list[tuple[str, int, int, str, str, int]]:
+    """[(critic, train C, seed, path, workload, test C)]. The cache-size shift is run on "base" (every test C);
+    the other workloads only at test C = train C, unless all_pairs. Sorted by (workload, test C) so each
+    worker mostly reuses the trace it already loaded."""
+    jobs = [(critic, tC, seed, path, w, C)
+            for critic, tC, seed, path in ckpts for w in workloads for C in test_sizes
+            if w == "base" or C == tC or all_pairs]
+    return sorted(jobs, key=lambda j: (j[4], j[5], j[0], j[1], j[2]))
+
+
+def shift_baselines(trace: Trace, cache_size: int, cfg: dict) -> dict[str, float]:
+    """LRU / ARC / Belady miss ratios on the eval windows of one test trace."""
+    return baseline_miss_ratios(trace, cache_size, cfg, {k: POLICIES[k] for k in SHIFT_REFS})
+
+
+def shift_row(job: tuple[str, int, int, str, str, int], trace: Trace, refs: dict[str, float], cfg: dict,
+              n_episodes: int | None = None) -> dict:
+    """Greedy miss ratio of one checkpoint's actor on (workload, test C), with the references and gap closed."""
+    critic, train_C, seed, path, workload, test_C = job
+    agent, _ = load_actor(path, test_C)
+    kw = eval_kwargs(cfg)
+    if n_episodes is not None:
+        kw["n_episodes"] = n_episodes
+    mr = evaluate(trace, test_C, agent.as_policy(), **kw)
+    return {"critic": critic, "train_C": train_C, "seed": seed, "workload": workload, "test_C": test_C,
+            "shifted": int(workload != "base" or test_C != train_C), "miss_ratio": mr, **refs,
+            "gap_closed": (refs["lru"] - mr) / (refs["lru"] - refs["belady"])}
+
+
+# multiprocessing workers (spawned processes: each keeps its own small trace cache)
+_WORKER_TRACES: dict[tuple[str, int], Trace] = {}
+
+
+def _init_worker() -> None:
+    torch.set_num_threads(1)          # one process per core; no thread oversubscription
+
+
+def _worker_trace(cfg: dict, workload: str, C: int) -> Trace:
+    key = (workload, C)
+    if key not in _WORKER_TRACES:
+        if len(_WORKER_TRACES) >= 2:  # a 2M-request trace is ~32 MB; keep at most two per worker
+            _WORKER_TRACES.pop(next(iter(_WORKER_TRACES)))
+        _WORKER_TRACES[key] = get_trace(cfg, C, workload)
+    return _WORKER_TRACES[key]
+
+
+def _baseline_task(args) -> tuple[str, int, dict[str, float]]:
+    cfg, workload, C = args
+    return workload, C, shift_baselines(_worker_trace(cfg, workload, C), C, cfg)
+
+
+def _shift_task(args) -> dict:
+    cfg, job, refs, n_episodes = args
+    return shift_row(job, _worker_trace(cfg, job[4], job[5]), refs, cfg, n_episodes)
+
+
+def _map(fn, tasks: list, workers: int):
+    """fn over tasks, in a spawned process pool if workers > 1; yields results as they finish."""
+    if workers <= 1:
+        _init_worker()
+        yield from map(fn, tasks)
+        return
+    import multiprocessing as mp
+    with mp.get_context("spawn").Pool(workers, initializer=_init_worker) as pool:
+        yield from pool.imap_unordered(fn, tasks)
+
+
+def _read_shift_baselines(path: str, cfg: dict) -> dict[tuple[str, int], dict[str, float]]:
+    if not os.path.exists(path):
+        return {}
+    kw = eval_kwargs(cfg)
+    with open(path) as f:
+        return {(r["workload"], int(r["cache_size"])): {k: float(r[k]) for k in SHIFT_REFS}
+                for r in csv.DictReader(f)
+                if int(r["n_episodes"]) == kw["n_episodes"] and int(r["episode_len"]) == kw["episode_len"]}
+
+
+def run_shift(cfg: dict, runs_dir: str, critics: list[str], workloads: list[str], test_sizes: list[int],
+              train_sizes: list[int] | None = None, seeds: list[int] | None = None, all_pairs: bool = False,
+              workers: int = 1, n_episodes: int | None = None, out: str | None = None) -> list[dict]:
+    """Evaluate trained actors on test settings they were not trained on. Writes {runs_dir}/shift.csv
+    (one row per checkpoint x test setting) and {runs_dir}/shift_baselines.csv (reused next time).
+    Missing test traces are generated into data/ first (by the baseline step)."""
+    if n_episodes is not None:        # same windows for the agents and the baselines (and the baseline cache)
+        cfg = {**cfg, "log": {**cfg["log"], "eval_episodes": n_episodes}}
+        n_episodes = None
+    ckpts =[c for c in find_checkpoints(runs_dir)
+             if c[0] in critics and (train_sizes is None or c[1] in train_sizes)
+             and (seeds is None or c[2] in seeds)]
+    if not ckpts:
+        raise SystemExit(f"no matching {{critic}}_c{{C}}_s{{seed}}.pt checkpoints in {runs_dir}")
+    jobs = shift_jobs(ckpts, workloads, test_sizes, all_pairs)
+
+    base_path = os.path.join(runs_dir, "shift_baselines.csv")
+    refs = _read_shift_baselines(base_path, cfg)
+    todo = sorted({(j[4], j[5]) for j in jobs} - set(refs))
+    if todo:
+        print(f"baselines for {len(todo)} test settings ({workers} workers) ...", flush=True)
+        for w, C, r in _map(_baseline_task, [(cfg, w, C) for w, C in todo], workers):
+            refs[(w, C)] = r
+            print(f"  {w:11s} C={C:<5d} " + "  ".join(f"{k} {v:.3f}" for k, v in r.items()), flush=True)
+        kw = eval_kwargs(cfg)
+        with open(base_path, "w", newline="") as f:
+            wr = csv.DictWriter(f, fieldnames=SHIFT_BASELINE_COLUMNS)
+            wr.writeheader()
+            wr.writerows({"workload": w, "cache_size": C, **r, **kw} for (w, C), r in sorted(refs.items()))
+
+    print(f"evaluating {len(jobs)} (checkpoint, test setting) pairs ...", flush=True)
+    rows = []
+    for k, row in enumerate(_map(_shift_task, [(cfg, j, refs[(j[4], j[5])], n_episodes) for j in jobs],
+                                 workers), 1):
+        rows.append(row)
+        if k % 10 == 0 or k == len(jobs):
+            print(f"  {k}/{len(jobs)}", flush=True)
+    rows.sort(key=lambda r: (r["workload"], r["critic"], r["train_C"], r["test_C"], r["seed"]))
+    out = out or os.path.join(runs_dir, "shift.csv")
+    with open(out, "w", newline="") as f:
+        wr = csv.DictWriter(f, fieldnames=SHIFT_COLUMNS)
+        wr.writeheader()
+        wr.writerows(rows)
+    _print_shift(rows)
+    print(f"wrote {out}")
+    return rows
+
+
+def _print_shift(rows: list[dict]) -> None:
+    """Seed-mean miss ratio and gap closed per (workload, critic, train C, test C)."""
+    groups: dict[tuple, list[dict]] = {}
+    for r in rows:
+        groups.setdefault((r["workload"], r["critic"], r["train_C"], r["test_C"]), []).append(r)
+    print(f"\n{'workload':11s} {'critic':11s} {'train C':>7s} {'test C':>6s} {'miss':>6s} {'LRU':>6s} "
+          f"{'Belady':>6s} {'gap':>6s} {'n':>2s}")
+    for (w, critic, tC, C), rs in groups.items():
+        m = lambda k: np.mean([r[k] for r in rs])
+        print(f"{w:11s} {critic:11s} {tC:7d} {C:6d} {m('miss_ratio'):6.3f} {m('lru'):6.3f} {m('belady'):6.3f} "
+              f"{m('gap_closed'):6.2f} {len(rs):2d}")
 
 
 # ------------------------------------------------------------------ run summaries
@@ -282,6 +458,18 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("checkpoint", help="greedy miss ratio of a checkpoint")
     c.add_argument("paths", nargs="+")
     c.add_argument("--episodes", type=int, default=None, help="default: cfg log.eval_episodes")
+    x = sub.add_parser("shift", help="train/test shift: trained actors on other cache sizes and workloads")
+    x.add_argument("--runs-dir", default="runs")
+    x.add_argument("--critics", nargs="+", default=["privileged", "standard"])
+    x.add_argument("--train-C", type=int, nargs="+", default=None, help="default: every checkpoint found")
+    x.add_argument("--test-C", type=int, nargs="+", default=None, help="default: cfg total_decisions keys")
+    x.add_argument("--seeds", type=int, nargs="+", default=None, help="default: every seed found")
+    x.add_argument("--workloads", nargs="+", default=list(WORKLOADS), choices=list(WORKLOADS))
+    x.add_argument("--all-pairs", action="store_true",
+                   help="non-base workloads at every test C too (default: only test C = train C)")
+    x.add_argument("--workers", type=int, default=os.cpu_count(), help="processes (1 = no pool)")
+    x.add_argument("--episodes", type=int, default=None, help="default: cfg log.eval_episodes")
+    x.add_argument("--out", default=None, help="default: {runs-dir}/shift.csv")
     s = sub.add_parser("summary", help="per-run and per-cache-size results from train.py CSVs")
     s.add_argument("--runs-dir", default="runs")
     s.add_argument("--baselines", default=None, help="default: {runs-dir}/baselines.csv")
@@ -305,6 +493,9 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "checkpoint":
         for p in args.paths:
             print(f"{p}: {evaluate_checkpoint(p, n_episodes=args.episodes):.4f}")
+    elif args.cmd == "shift":
+        run_shift(cfg, args.runs_dir, args.critics, args.workloads, args.test_C or sorted(cfg["total_decisions"]),
+                  args.train_C, args.seeds, args.all_pairs, args.workers, args.episodes, args.out)
     else:
         summarize(args.runs_dir, cfg, args.baselines or os.path.join(args.runs_dir, "baselines.csv"), args.smooth,
                   args.rule)

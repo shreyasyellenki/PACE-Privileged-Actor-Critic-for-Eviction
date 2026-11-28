@@ -33,11 +33,13 @@ class Trace:
 
 
 def generate(n: int, cache_size: int, seed: int, hot_frac: float = 1.0,
-             p_hot: float = 0.6, p_scan: float = 0.25, p_loop: float = 0.15) -> np.ndarray:
+             p_hot: float = 0.6, p_scan: float = 0.25, p_loop: float = 0.15,
+             phase_mult: int = 100) -> np.ndarray:
     """Synthetic trace of n page IDs: three INTERLEAVED streams (like several clients at once).
 
     Each request comes from one stream, chosen at random:
-      hot  (p_hot):  Zipf over a hot set of hot_frac*C pages; the hot set is redrawn every 100C requests
+      hot  (p_hot):  Zipf over a hot set of hot_frac*C pages; the hot set is redrawn every
+                     phase_mult*C requests (default 100C)
       scan (p_scan): sequential pages, mostly used once; jumps to a new spot every ~2C requests
       loop (p_loop): cycles over 0.5C to 2C pages, 2 to 5 times, then starts a new loop
 
@@ -49,7 +51,7 @@ def generate(n: int, cache_size: int, seed: int, hot_frac: float = 1.0,
     rng = np.random.default_rng(seed)
     n_pages = 40 * C                   # footprint well above 10C
     hot_size = int(hot_frac * C)
-    phase_len = 100 * C
+    phase_len = phase_mult * C
 
     zipf_p = 1.0 / np.arange(1, hot_size + 1)
     zipf_p /= zipf_p.sum()
@@ -93,15 +95,35 @@ def compute_next_use(reqs: np.ndarray) -> np.ndarray:
     return nxt
 
 
-def make_trace(n: int, cache_size: int, seed: int = 0) -> Trace:
-    """generate() + compute_next_use() bundled into a Trace."""
-    reqs = generate(n, cache_size, seed)
-    return Trace(reqs, compute_next_use(reqs), cache_size, seed)
+# Named workloads for train/test-shift evaluation: generate() kwargs. "base" is what every run trains on.
+# A "seed" entry is an offset added to the trace seed (same distribution, different sample).
+WORKLOADS: dict[str, dict] = {
+    "base":       {},
+    "base_s1":    {"seed": 1},                                     # control: same mix, new sample
+    "scan_heavy": {"p_hot": 0.30, "p_scan": 0.55, "p_loop": 0.15},
+    "loop_heavy": {"p_hot": 0.30, "p_scan": 0.15, "p_loop": 0.55},
+    "hot_heavy":  {"p_hot": 0.85, "p_scan": 0.10, "p_loop": 0.05},
+    "fast_phase": {"phase_mult": 25},                              # hot set changes 4x as often
+    "slow_phase": {"phase_mult": 400},                             # 4x less often
+    "small_hot":  {"hot_frac": 0.5},
+}
 
 
-def trace_path(cache_size: int, seed: int = 0) -> str:
-    """Standard file name, so every script finds the same trace: data/trace_c{C}_s{seed}.npz"""
-    return f"data/trace_c{cache_size}_s{seed}.npz"
+def make_trace(n: int, cache_size: int, seed: int = 0, workload: str = "base") -> Trace:
+    """generate() + compute_next_use() bundled into a Trace. workload: a WORKLOADS key."""
+    kw = dict(WORKLOADS[workload])
+    gen_seed = seed + kw.pop("seed", 0)
+    reqs = generate(n, cache_size, gen_seed, **kw)
+    return Trace(reqs, compute_next_use(reqs), cache_size, gen_seed)
+
+
+def trace_path(cache_size: int, seed: int = 0, workload: str = "base") -> str:
+    """Standard file name, so every script finds the same trace: data/trace_c{C}_s{seed}.npz for
+    "base" (the training trace), data/trace_{workload}_c{C}_s{seed}.npz otherwise."""
+    if workload not in WORKLOADS:
+        raise ValueError(f"unknown workload {workload!r}; choose from {sorted(WORKLOADS)}")
+    prefix = "trace" if workload == "base" else f"trace_{workload}"
+    return f"data/{prefix}_c{cache_size}_s{seed}.npz"
 
 
 def save_trace(path: str, trace: Trace) -> None:

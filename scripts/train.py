@@ -65,13 +65,13 @@ def rollout_requests(buf: RolloutBuffer, gamma: float) -> int:
     return round(buf.discount.double().log().sum().item() / math.log(gamma))
 
 
-def get_trace(cfg: dict, cache_size: int) -> Trace:
-    path = trace_path(cache_size)
+def get_trace(cfg: dict, cache_size: int, workload: str = "base") -> Trace:
+    path = trace_path(cache_size, workload=workload)
     if os.path.exists(path):
         return load_trace(path)
-    print(f"{path} not found; generating {cfg['trace_len']} requests (seed 0)")
+    print(f"{path} not found; generating {cfg['trace_len']} requests (workload {workload}, seed 0)", flush=True)
     t0 = time.time()
-    trace = make_trace(cfg["trace_len"], cache_size, seed=0)
+    trace = make_trace(cfg["trace_len"], cache_size, seed=0, workload=workload)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     save_trace(path, trace)
     print(f"saved {path} ({time.time() - t0:.1f}s)")
