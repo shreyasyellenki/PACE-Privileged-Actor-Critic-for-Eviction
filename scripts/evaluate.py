@@ -84,9 +84,10 @@ def read_baselines(path: str) -> dict[int, dict[str, float]]:
     return out
 
 
-def get_baselines(cache_sizes, cfg: dict, path: str) -> dict[int, dict[str, float]]:
+def get_baselines(cache_sizes, cfg: dict, path: str, workload: str = "base") -> dict[int, dict[str, float]]:
     """Baselines for the given cache sizes, read from `path` if present, computing (and saving) any missing.
-    Only reuses a cached file computed with the same eval settings."""
+    Only reuses a cached file computed with the same eval settings. One file per workload (the caller
+    picks the path; runs on a workload live in their own folder, and so does its baselines.csv)."""
     have: dict[int, dict[str, float]] = {}
     if os.path.exists(path):
         with open(path) as f:
@@ -96,8 +97,8 @@ def get_baselines(cache_sizes, cfg: dict, path: str) -> dict[int, dict[str, floa
             have = read_baselines(path)
     missing = [C for C in cache_sizes if C not in have]
     for C in missing:
-        print(f"computing baselines for C={C} ...", flush=True)
-        have[C] = baseline_miss_ratios(get_trace(cfg, C), C, cfg)
+        print(f"computing baselines for C={C} (workload {workload}) ...", flush=True)
+        have[C] = baseline_miss_ratios(get_trace(cfg, C, workload), C, cfg)
     if missing:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         write_baselines(path, have, cfg)
@@ -121,13 +122,15 @@ def load_agent(path: str, device: str = "cpu") -> tuple[PPOAgent, dict]:
 
 def evaluate_checkpoint(path: str, trace: Trace | None = None, n_episodes: int | None = None,
                         device: str = "cpu") -> float:
-    """Greedy miss ratio of a checkpoint's actor on the eval windows (train.py's settings by default)."""
+    """Greedy miss ratio of a checkpoint's actor on the eval windows (train.py's settings by default), on
+    the workload it was trained on unless `trace` is given."""
     agent, ckpt = load_agent(path, device)
     cfg, C = ckpt["cfg"], agent.cache_size
     kw = eval_kwargs(cfg)
     if n_episodes is not None:
         kw["n_episodes"] = n_episodes
-    return evaluate(get_trace(cfg, C) if trace is None else trace, C, agent.as_policy(), **kw)
+    trace = get_trace(cfg, C, ckpt.get("workload", "base")) if trace is None else trace
+    return evaluate(trace, C, agent.as_policy(), **kw)
 
 
 # ------------------------------------------------------------------ train/test shift
@@ -136,7 +139,8 @@ CKPT_RE = re.compile(r"^(?P<critic>\w+?)_c(?P<C>\d+)_s(?P<seed>\d+)\.pt$")
 SHIFT_REFS = ("lru", "arc", "belady")
 SHIFT_COLUMNS = ("critic", "train_C", "seed", "workload", "test_C", "shifted", "miss_ratio", *SHIFT_REFS,
                  "gap_closed")
-SHIFT_BASELINE_COLUMNS = ("workload", "cache_size", *SHIFT_REFS, "n_episodes", "episode_len")
+SHIFT_WORKLOADS = [w for w in WORKLOADS if not w.startswith("pred_")]   # pred_* belong to the predictability exp.
+SHIFT_BASELINE_COLUMNS =("workload", "cache_size", *SHIFT_REFS, "n_episodes", "episode_len")
 
 
 def load_actor(path: str, test_C: int, device: str = "cpu") -> tuple[PPOAgent, dict]:
@@ -391,11 +395,19 @@ def speedup(rows: list[dict], other: str = "privileged") -> dict:
             "n_standard": len(by["standard"]), f"n_{other}": len(by[other])}
 
 
-def summarize(runs_dir: str, cfg: dict, baselines_path: str, smooth: int = 3, rule: str = "stay") -> list[dict]:
+def workload_of(runs_dir: str) -> str:
+    """The workload a runs folder was trained on: runs/{workload}/ -> workload, anything else -> "base"."""
+    name = os.path.basename(os.path.normpath(runs_dir))
+    return name if name in WORKLOADS else "base"
+
+
+def summarize(runs_dir: str, cfg: dict, baselines_path: str, smooth: int = 3, rule: str = "stay",
+              workload: str | None = None) -> list[dict]:
+    """workload: the trace the runs were trained on (for the baselines); default from the folder name."""
     runs = find_runs(runs_dir)
     if not runs:
         raise SystemExit(f"no {{critic}}_c{{C}}_s{{seed}}.csv files in {runs_dir}")
-    base = get_baselines(sorted({C for _, C, _, _ in runs}), cfg, baselines_path)
+    base = get_baselines(sorted({C for _, C, _, _ in runs}), cfg, baselines_path, workload or workload_of(runs_dir))
     rows = []
     for critic, C, seed, p in runs:
         try:
@@ -455,6 +467,7 @@ def build_parser() -> argparse.ArgumentParser:
     b = sub.add_parser("baselines", help="baseline miss ratios and the target, per cache size")
     b.add_argument("--cache-sizes", type=int, nargs="+", default=None, help="default: cfg total_decisions keys")
     b.add_argument("--out", default="runs/baselines.csv")
+    b.add_argument("--workload", choices=list(WORKLOADS), default="base")
     c = sub.add_parser("checkpoint", help="greedy miss ratio of a checkpoint")
     c.add_argument("paths", nargs="+")
     c.add_argument("--episodes", type=int, default=None, help="default: cfg log.eval_episodes")
@@ -464,7 +477,7 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--train-C", type=int, nargs="+", default=None, help="default: every checkpoint found")
     x.add_argument("--test-C", type=int, nargs="+", default=None, help="default: cfg total_decisions keys")
     x.add_argument("--seeds", type=int, nargs="+", default=None, help="default: every seed found")
-    x.add_argument("--workloads", nargs="+", default=list(WORKLOADS), choices=list(WORKLOADS))
+    x.add_argument("--workloads", nargs="+", default=SHIFT_WORKLOADS, choices=list(WORKLOADS))
     x.add_argument("--all-pairs", action="store_true",
                    help="non-base workloads at every test C too (default: only test C = train C)")
     x.add_argument("--workers", type=int, default=os.cpu_count(), help="processes (1 = no pool)")
@@ -476,6 +489,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--smooth", type=int, default=3, help="evals averaged for steps to target (1 = raw)")
     s.add_argument("--rule", choices=("stay", "first"), default="stay",
                    help="stay: reach the target and stay there (default); first: first time it gets there")
+    s.add_argument("--workload", choices=list(WORKLOADS), default=None,
+                   help="trace the runs were trained on; default: the folder name if it is a workload, else base")
     return ap
 
 
@@ -485,7 +500,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.cmd == "baselines":
         sizes = args.cache_sizes or sorted(cfg["total_decisions"])
         os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
-        res = {C: baseline_miss_ratios(get_trace(cfg, C), C, cfg) for C in sizes}
+        res = {C: baseline_miss_ratios(get_trace(cfg, C, args.workload), C, cfg) for C in sizes}
         write_baselines(args.out, res, cfg)
         for C, r in res.items():
             print(f"C={C}: " + "  ".join(f"{k} {v:.3f}" for k, v in r.items()) + f"  target {target_for(r):.3f}")
@@ -498,7 +513,7 @@ def main(argv: list[str] | None = None) -> None:
                   args.train_C, args.seeds, args.all_pairs, args.workers, args.episodes, args.out)
     else:
         summarize(args.runs_dir, cfg, args.baselines or os.path.join(args.runs_dir, "baselines.csv"), args.smooth,
-                  args.rule)
+                  args.rule, args.workload)
 
 
 if __name__ == "__main__":

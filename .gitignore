@@ -223,3 +223,7 @@ runs/*
 !runs/*.csv
 *.npz
 __pycache__/
+# per-workload run folders (runs/{workload}/): keep their CSVs like runs/*.csv
+!runs/*/
+runs/*/*
+!runs/*/*.csv

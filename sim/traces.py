@@ -34,7 +34,8 @@ class Trace:
 
 def generate(n: int, cache_size: int, seed: int, hot_frac: float = 1.0,
              p_hot: float = 0.6, p_scan: float = 0.25, p_loop: float = 0.15,
-             phase_mult: int = 100) -> np.ndarray:
+             phase_mult: int = 100, preview_p: float | None = None, preview_mult: int = 10,
+             preview_rate: float = 0.3) -> np.ndarray:
     """Synthetic trace of n page IDs: three INTERLEAVED streams (like several clients at once).
 
     Each request comes from one stream, chosen at random:
@@ -46,6 +47,15 @@ def generate(n: int, cache_size: int, seed: int, hot_frac: float = 1.0,
     Interleaving matters: scans and loops constantly push hot pages out of an LRU cache, so a
     past-only policy that uses history (e.g. ARC) clearly beats LRU. There is room to learn
     without seeing the future. All sizes scale with C, so only the reward delay changes with C.
+
+    Preview (predictability experiment; off when preview_p is None, which leaves the trace unchanged):
+    in the last preview_mult*C requests of every phase, each request is replaced with probability
+    preview_rate by a PREVIEW request: a uniform draw from a preview set of hot_size pages. Per phase,
+    with probability preview_p the preview set is the NEXT phase's hot set (a real signal of what is
+    about to become hot); otherwise it is a decoy set that never becomes hot. Every random draw is made
+    whatever preview_p is, so two traces with the same seed and different preview_p differ ONLY in
+    which set the preview requests come from: the amount of preview traffic, the hot-set changes and
+    all other streams are identical. preview_p sets how predictable the next hot set is from the past.
     """
     C = cache_size
     rng = np.random.default_rng(seed)
@@ -57,14 +67,33 @@ def generate(n: int, cache_size: int, seed: int, hot_frac: float = 1.0,
     zipf_p /= zipf_p.sum()
     stream = rng.choice(3, size=n, p=[p_hot, p_scan, p_loop])
     zipf_draw = rng.choice(hot_size, size=n, p=zipf_p)
+    preview = preview_p is not None
+    if preview:
+        if not 0 <= preview_p <= 1:
+            raise ValueError(f"preview_p must be in [0, 1], got {preview_p}")
+        window = preview_mult * C
+        if window >= phase_len:
+            raise ValueError(f"preview window {window} must be shorter than the phase {phase_len}")
+        preview_req = rng.random(n) < preview_rate
+        preview_idx = rng.integers(hot_size, size=n)
+        next_hot = rng.choice(n_pages, size=hot_size, replace=False)
 
     out = np.empty(n, dtype=np.int64)
-    hot = None
+    hot = preview_set = None
     scan_pos = int(rng.integers(n_pages))
     loop_base = loop_size = loop_i = loop_left = 0
     for t in range(n):
         if t % phase_len == 0:                         # phase shift: new hot set
-            hot = rng.choice(n_pages, size=hot_size, replace=False)
+            if preview:                                # next phase's set is drawn one phase ahead
+                hot = next_hot
+                next_hot = rng.choice(n_pages, size=hot_size, replace=False)
+                decoy = rng.choice(np.setdiff1d(np.arange(n_pages), next_hot), size=hot_size, replace=False)
+                preview_set = next_hot if rng.random() < preview_p else decoy
+            else:
+                hot = rng.choice(n_pages, size=hot_size, replace=False)
+        if preview and t % phase_len >= phase_len - window and preview_req[t]:
+            out[t] = preview_set[preview_idx[t]]
+            continue
         s = stream[t]
         if s == 0:                                     # hot
             out[t] = hot[zipf_draw[t]]
@@ -106,6 +135,12 @@ WORKLOADS: dict[str, dict] = {
     "fast_phase": {"phase_mult": 25},                              # hot set changes 4x as often
     "slow_phase": {"phase_mult": 400},                             # 4x less often
     "small_hot":  {"hot_frac": 0.5},
+    # predictability experiment: a preview burst before every hot-set change is real with prob preview_p
+    "pred_p0":    {"preview_p": 0.0},                              # always a decoy: next hot set unpredictable
+    "pred_p025":  {"preview_p": 0.25},
+    "pred_p05":   {"preview_p": 0.5},
+    "pred_p075":  {"preview_p": 0.75},
+    "pred_p1":    {"preview_p": 1.0},                              # always real: next hot set predictable
 }
 
 

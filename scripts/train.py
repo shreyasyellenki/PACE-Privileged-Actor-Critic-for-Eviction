@@ -12,7 +12,8 @@ Writes {out_dir}/{critic}_c{C}_s{seed}.csv (one row per update, flushed as it go
 metric not computed that update) and the checkpoint {out_dir}/{critic}_c{C}_s{seed}.pt.
 value_loss / explained_var are for the baseline critic; value_loss_boot / explained_var_boot are for
 the separate bootstrap critic and only filled for "mixed" and "reverse".
-The trace is data/trace_c{C}_s0.npz (generated and saved if missing).
+The trace is data/trace_c{C}_s0.npz (generated and saved if missing). --workload trains on another
+sim.traces.WORKLOADS trace instead (data/trace_{workload}_c{C}_s0.npz) and writes to runs/{workload}/.
 """
 import argparse
 import csv
@@ -27,7 +28,7 @@ from agent.config import load_config
 from agent.ppo import ARMS, PPOAgent, RolloutBuffer
 from sim.cache_env import VecCacheEnv
 from sim.policies import evaluate
-from sim.traces import Trace, load_trace, make_trace, save_trace, trace_path
+from sim.traces import WORKLOADS, Trace, load_trace, make_trace, save_trace, trace_path
 
 try:
     from agent.metrics import explained_variance, gradient_variance
@@ -78,11 +79,17 @@ def get_trace(cfg: dict, cache_size: int, workload: str = "base") -> Trace:
     return trace
 
 
+def default_out_dir(workload: str = "base") -> str:
+    """runs/ for the base workload (the main experiment), runs/{workload}/ for any other, so runs on
+    different workloads never share a folder (evaluate.py summary works on one folder at a time)."""
+    return "runs" if workload == "base" else os.path.join("runs", workload)
+
+
 def train(cfg: dict, critic: str, cache_size: int, seed: int, device: str = "cpu", out_dir: str = "runs",
-          trace: Trace | None = None, total_decisions: int | None = None) -> str:
-    """One training run. Returns the CSV path."""
+          trace: Trace | None = None, total_decisions: int | None = None, workload: str = "base") -> str:
+    """One training run on sim.traces.WORKLOADS[workload] (ignored if `trace` is given). Returns the CSV path."""
     C, log, p = cache_size, cfg["log"], cfg["ppo"]
-    trace = get_trace(cfg, C) if trace is None else trace
+    trace = get_trace(cfg, C, workload) if trace is None else trace
     total_decisions = cfg["total_decisions"][C] if total_decisions is None else total_decisions
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -99,7 +106,7 @@ def train(cfg: dict, critic: str, cache_size: int, seed: int, device: str = "cpu
 
     def checkpoint(u: int) -> None:
         torch.save({"agent": agent.state_dict(), "cfg": cfg, "update": u, "seed": seed,
-                    "decisions": decisions}, ckpt_path)
+                    "decisions": decisions, "workload": workload}, ckpt_path)
 
     with open(csv_path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=COLUMNS, restval="")
@@ -146,7 +153,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--device", choices=("auto", "cpu", "mps", "cuda"), default="auto")
     ap.add_argument("--total-decisions", type=int, default=None, help="override cfg total_decisions[C]")
     ap.add_argument("--config", default="config.yaml")
-    ap.add_argument("--out-dir", default="runs")
+    ap.add_argument("--workload", choices=list(WORKLOADS), default="base",
+                    help="training trace (sim.traces.WORKLOADS); e.g. pred_p0 / pred_p05 / pred_p1")
+    ap.add_argument("--out-dir", default=None, help="default: runs (base) or runs/{workload}")
     return ap
 
 
@@ -154,7 +163,8 @@ def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     device = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
     path = train(load_config(args.config), args.critic, args.cache_size, args.seed, device=device,
-                 out_dir=args.out_dir, total_decisions=args.total_decisions)
+                 out_dir=args.out_dir or default_out_dir(args.workload), total_decisions=args.total_decisions,
+                 workload=args.workload)
     print(f"wrote {path}")
 
 
